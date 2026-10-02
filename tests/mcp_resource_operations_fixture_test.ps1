@@ -1,0 +1,329 @@
+#Requires -Version 7
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "mcp_http_client.ps1")
+
+function Assert-Equal([object]$Actual, [object]$Expected, [string]$Message) {
+    if ($Actual -ne $Expected) { throw "$Message Expected '$Expected', got '$Actual'." }
+}
+
+foreach ($invalid in @($null, "", " ", @("first", "second"), "bad`r`nheader")) {
+    $rejected = $false
+    try { Assert-McpSessionId $invalid }
+    catch { $rejected = $true }
+    Assert-Equal $rejected $true "Invalid session ID must be rejected."
+}
+
+$request = New-McpRequest -Method Post -Url "http://localhost:12345/mcp" -SessionId "fixture-session" -Body '{}'
+try {
+    Assert-Equal ([string]::Join('', $request.Headers.GetValues("MCP-Session-Id"))) "fixture-session" "Scalar session header."
+    Assert-Equal $request.Content.Headers.ContentType.MediaType "application/json" "JSON request content type."
+}
+finally { $request.Dispose() }
+
+foreach ($request in @(
+    (New-McpRequest -Method Post -Url "http://localhost:12345/mcp"),
+    (New-McpRequest -Method Delete -Url "http://localhost:12345/mcp" -SessionId "fixture-session" -Body $null)
+)) {
+    try { Assert-Equal ($null -eq $request.Content) $true "Omitted or null body must not create content." }
+    finally { $request.Dispose() }
+}
+
+$response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::OK)
+try {
+    $null = $response.Headers.TryAddWithoutValidation("MCP-Session-Id", [string[]]@("first", "second"))
+    $rejected = $false
+    try { Get-RequiredHeaderValue -Response $response -Name "MCP-Session-Id" | Out-Null }
+    catch { $rejected = $true }
+    Assert-Equal $rejected $true "Multiple session response headers must be rejected."
+}
+finally { $response.Dispose() }
+
+foreach ($arguments in @(
+    @(),
+    @("-Uri", " ")
+)) {
+    $process = [System.Diagnostics.Process]::new()
+    $process.StartInfo = [System.Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+    $process.StartInfo.UseShellExecute = $false
+    $process.StartInfo.RedirectStandardOutput = $true
+    $process.StartInfo.RedirectStandardError = $true
+    $process.StartInfo.RedirectStandardInput = $true
+    foreach ($argument in @("-NoProfile", "-NonInteractive", "-File", (Join-Path $PSScriptRoot "mcp_read.ps1")) + $arguments) {
+        $process.StartInfo.ArgumentList.Add($argument)
+    }
+    try {
+        $null = $process.Start()
+        $process.StandardInput.Close()
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(10000)) { throw "Invalid URI should fail without an interactive prompt." }
+        Assert-Equal $process.ExitCode 1 "Invalid URI exit code."
+        Assert-Equal $stdout.GetAwaiter().GetResult() "" "Invalid URI must not emit stdout."
+        Assert-Equal ($stderr.GetAwaiter().GetResult().Contains("Specify a non-empty resource URI")) $true "Invalid URI diagnostic."
+    }
+    finally {
+        if ($process.Id -and -not $process.HasExited) { $process.Kill($true); $process.WaitForExit() }
+        $process.Dispose()
+    }
+}
+
+function Invoke-HttpFixture([string]$Mode, [string]$OutputPath) {
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $sessionId = "fixture-" + [guid]::NewGuid().ToString("N")
+    $connections = [System.Collections.Generic.List[System.Net.Sockets.TcpClient]]::new()
+    $methods = [System.Collections.Generic.List[string]]::new()
+    $requestIds = [System.Collections.Generic.List[int]]::new()
+    $sseStream = $null
+    $process = [System.Diagnostics.Process]::new()
+    $process.StartInfo = [System.Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+    $process.StartInfo.UseShellExecute = $false
+    $process.StartInfo.RedirectStandardOutput = $true
+    $process.StartInfo.RedirectStandardError = $true
+    $process.StartInfo.RedirectStandardInput = $true
+    foreach ($argument in @("-NoProfile", "-NonInteractive", "-File")) { $process.StartInfo.ArgumentList.Add($argument) }
+    if ($Mode.StartsWith("discovery")) {
+        $process.StartInfo.ArgumentList.Add((Join-Path $PSScriptRoot "mcp_discover.ps1"))
+        $process.StartInfo.ArgumentList.Add("-OutputPath")
+        $process.StartInfo.ArgumentList.Add($OutputPath)
+        if ($Mode.StartsWith("discovery-watch")) {
+            $process.StartInfo.ArgumentList.Add("-WatchSeconds")
+            $process.StartInfo.ArgumentList.Add("1")
+        }
+    }
+    else {
+        $process.StartInfo.ArgumentList.Add((Join-Path $PSScriptRoot "mcp_read.ps1"))
+        foreach ($argument in @("-Uri", "morrowind://memory/index.json", "-TimeoutSeconds", "1")) {
+            $process.StartInfo.ArgumentList.Add($argument)
+        }
+    }
+    $process.StartInfo.Environment["MWMCP_SERVER_ADDRESS"] = "127.0.0.1"
+    $process.StartInfo.Environment["MWMCP_SERVER_PORT"] = [string]$listener.LocalEndpoint.Port
+    try {
+        $null = $process.Start()
+        $process.StandardInput.Close()
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $expectedCount = switch ($Mode) {
+            "discovery" { 7 }
+            "discovery-delete-error" { 7 }
+            "discovery-double-error" { 4 }
+            "discovery-watch" { 9 }
+            "discovery-watch-error" { 9 }
+            { $_ -in @("missing-header", "multiple-header", "empty-header") } { 1 }
+            "initialize-error" { 2 }
+            "notification-error" { 3 }
+            default { 4 }
+        }
+        for ($index = 0; $index -lt $expectedCount; $index++) {
+            $accept = $listener.AcceptTcpClientAsync()
+            if (-not $accept.Wait(10000)) { throw "${Mode}: timed out accepting request $index." }
+            $connection = $accept.Result
+            $connections.Add($connection)
+            $stream = $connection.GetStream()
+            $stream.ReadTimeout = 5000
+            $headerBytes = [System.Collections.Generic.List[byte]]::new()
+            do {
+                $nextByte = $stream.ReadByte()
+                if ($nextByte -lt 0) { throw "${Mode}: unexpected EOF." }
+                $headerBytes.Add([byte]$nextByte)
+                $headerText = [System.Text.Encoding]::ASCII.GetString($headerBytes.ToArray())
+            } until ($headerText.EndsWith("`r`n`r`n"))
+            $lines = $headerText.Split(@("`r`n"), [System.StringSplitOptions]::None)
+            $headers = @{}
+            foreach ($line in $lines | Select-Object -Skip 1) {
+                if ($line.Contains(':')) {
+                    $parts = $line.Split(':', 2)
+                    $headers[$parts[0]] = $parts[1].Trim()
+                }
+            }
+            $length = 0
+            if ($headers.ContainsKey("Content-Length")) { $length = [int]$headers["Content-Length"] }
+            $bodyBytes = [byte[]]::new($length)
+            $offset = 0
+            while ($offset -lt $length) {
+                $received = $stream.Read($bodyBytes, $offset, $length - $offset)
+                if ($received -eq 0) { throw "${Mode}: truncated request." }
+                $offset += $received
+            }
+            $isDelete = $lines[0].StartsWith("DELETE ")
+            $isGet = $lines[0].StartsWith("GET ")
+            $message = $null
+            if (-not $isDelete -and -not $isGet) {
+                Assert-Equal ($lines[0].StartsWith("POST ")) $true "Requests must use POST."
+                Assert-Equal ($headers["Content-Type"].StartsWith("application/json")) $true "JSON request."
+                $message = [System.Text.Encoding]::UTF8.GetString($bodyBytes) | ConvertFrom-Json
+                if ($null -ne $message.id) { $requestIds.Add([int]$message.id) }
+            }
+            $method = if ($isDelete) { "DELETE" } elseif ($isGet) { "GET" } else { $message.method }
+            $methods.Add($method)
+            Assert-Equal $headers["MCP-Protocol-Version"] "2025-11-25" "Protocol header."
+            if ($index -eq 0) {
+                Assert-Equal $method "initialize" "Fresh session starts with initialize."
+                Assert-Equal $headers.ContainsKey("MCP-Session-Id") $false "No prior session ID on initialize."
+            }
+            else { Assert-Equal $headers["MCP-Session-Id"] $sessionId "Same scalar session ID within invocation."
+            }
+            if ($isGet) {
+                Assert-Equal $length 0 "SSE GET has no body."
+                Assert-Equal $headers.ContainsKey("Content-Type") $false "SSE GET has no request content type."
+                Assert-Equal $headers["Accept"] "text/event-stream" "SSE GET Accept header."
+                $sseStream = $stream
+                $eventBytes = [System.Text.Encoding]::UTF8.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: text/event-stream`r`nConnection: close`r`n`r`ndata: {`"jsonrpc`":`"2.0`",`"method`":`"notifications/resources/list_changed`"}`n`n")
+                $stream.Write($eventBytes, 0, $eventBytes.Length)
+                continue
+            }
+            if ($method -eq "resources/read") {
+                Assert-Equal $message.params.uri "morrowind://memory/index.json" "Forward requested URI."
+            }
+            if (($Mode -eq "read-timeout" -and $method -eq "resources/read") -or ($Mode -eq "delete-timeout" -and $isDelete)) {
+                continue
+            }
+            $status = 200
+            $contentType = "application/json"
+            $extraHeaders = ""
+            $result = switch ($method) {
+                "initialize" { @{ protocolVersion = "2025-11-25"; capabilities = @{}; serverInfo = @{ name = "fixture"; version = "1" } } }
+                "tools/list" { @{ tools = @() } }
+                "resources/list" { @{ resources = @(@{ uri = "morrowind://memory/index.json" }) } }
+                "resources/templates/list" { @{ resourceTemplates = @(@{ name = "memory-entity"; uriTemplate = "morrowind://memory/{entity}/{document}" }) } }
+                "prompts/list" { @{ prompts = @() } }
+                "resources/read" { @{ contents = @(@{ uri = $message.params.uri; mimeType = "application/json"; text = '{"fixture":true}' }) } }
+                default { @{} }
+            }
+            $responseBody = @{ jsonrpc = "2.0"; id = $message.id; result = $result } | ConvertTo-Json -Depth 16 -Compress
+            if ($method -eq "initialize") {
+                $extraHeaders = "MCP-Session-Id: $sessionId`r`n"
+                if ($Mode -eq "missing-header") { $extraHeaders = "" }
+                if ($Mode -eq "multiple-header") { $extraHeaders += "MCP-Session-Id: second`r`n" }
+                if ($Mode -eq "empty-header") { $extraHeaders = "MCP-Session-Id: `r`n" }
+                if ($Mode -eq "initialize-error") { $responseBody = '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"initialize fixture failure"}}' }
+            }
+            if ($method -eq "notifications/initialized") {
+                $status = if ($Mode -eq "notification-error") { 500 } else { 202 }
+                $responseBody = ""
+            }
+            if ($method -eq "resources/read") {
+                switch ($Mode) {
+                    "http-error" { $status = 500 }
+                    "rpc-error" { $responseBody = '{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"read fixture failure"}}' }
+                    "invalid-json" { $responseBody = '{' }
+                    "no-result" { $responseBody = '{"jsonrpc":"2.0","id":2}' }
+                    "wrong-id" { $responseBody = '{"jsonrpc":"2.0","id":99,"result":{}}' }
+                    "sse-response" { $contentType = "text/event-stream" }
+                }
+            }
+            if ($Mode -eq "discovery-double-error" -and $method -eq "tools/list") {
+                $responseBody = '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"primary discovery fixture failure"}}'
+            }
+            if ($Mode.StartsWith("discovery-watch") -and $method -eq "resources/list" -and $methods.Contains("GET")) {
+                $responseBody = @{ jsonrpc = "2.0"; id = $message.id; result = @{ resources = @(@{ uri = "morrowind://memory/index.json"; name = "refreshed" }) } } | ConvertTo-Json -Depth 16 -Compress
+                if ($Mode -eq "discovery-watch-error") {
+                    $responseBody = '{"jsonrpc":"2.0","id":6,"error":{"code":-32603,"message":"watch refresh fixture failure"}}'
+                }
+            }
+            if ($isDelete) {
+                Assert-Equal $length 0 "DELETE has no body."
+                $status = if ($Mode -in @("delete-error", "discovery-delete-error", "discovery-double-error")) { 500 } else { 204 }
+                $responseBody = ""
+            }
+            $payload = [System.Text.Encoding]::UTF8.GetBytes($responseBody)
+            $responseHeaders = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $status Fixture`r`n${extraHeaders}Content-Type: $contentType`r`nContent-Length: $($payload.Length)`r`nConnection: close`r`n`r`n")
+            $stream.Write($responseHeaders, 0, $responseHeaders.Length)
+            $stream.Write($payload, 0, $payload.Length)
+            $connection.Dispose()
+        }
+        if (-not $process.WaitForExit(10000)) { throw "${Mode}: child failed to exit within deadline." }
+        $output = $stdout.GetAwaiter().GetResult()
+        $errorOutput = $stderr.GetAwaiter().GetResult()
+        $expectedMethods = if ($Mode.StartsWith("discovery-watch")) {
+            "initialize,notifications/initialized,tools/list,resources/list,resources/templates/list,prompts/list,GET,resources/list,DELETE"
+        }
+        elseif ($Mode -in @("discovery", "discovery-delete-error")) {
+            "initialize,notifications/initialized,tools/list,resources/list,resources/templates/list,prompts/list,DELETE"
+        }
+        elseif ($Mode -eq "discovery-double-error") { "initialize,notifications/initialized,tools/list,DELETE" }
+        elseif ($expectedCount -eq 1) { "initialize" }
+        elseif ($expectedCount -eq 2) { "initialize,DELETE" }
+        elseif ($expectedCount -eq 3) { "initialize,notifications/initialized,DELETE" }
+        else { "initialize,notifications/initialized,resources/read,DELETE" }
+        Assert-Equal ($methods -join ',') $expectedMethods "Request order and cleanup."
+        if ($Mode.StartsWith("discovery-watch")) {
+            Assert-Equal ($requestIds -join ',') "1,2,3,4,5,6" "Watch refresh ID follows all four initial lists."
+            $buffer = [byte[]]::new(1)
+            $peerClosed = $sseStream.ReadAsync($buffer, 0, 1)
+            try {
+                Assert-Equal $peerClosed.Wait(5000) $true "SSE peer closes within deadline."
+                Assert-Equal $peerClosed.Result 0 "SSE peer closed on normal or error exit."
+            }
+            catch {
+                if ($peerClosed.IsFaulted -and $peerClosed.Exception.InnerException -is [System.IO.IOException]) {
+                    $socketError = $peerClosed.Exception.InnerException.InnerException
+                    Assert-Equal ($socketError -is [System.Net.Sockets.SocketException] -and $socketError.SocketErrorCode -eq [System.Net.Sockets.SocketError]::ConnectionReset) $true "Only a peer connection reset can substitute for EOF."
+                }
+                else { throw }
+            }
+        }
+        if ($Mode -in @("success", "discovery", "discovery-watch")) {
+            Assert-Equal $process.ExitCode 0 "Successful process."
+            Assert-Equal $errorOutput "" "No success diagnostics."
+            if ($Mode -eq "success") {
+                $document = $output | ConvertFrom-Json
+                Assert-Equal $document.contents[0].uri "morrowind://memory/index.json" "Requested URI content."
+                Assert-Equal (($document.contents[0].text | ConvertFrom-Json).fixture) $true "Read current content."
+            }
+            else {
+                $document = Get-Content -LiteralPath $OutputPath -Raw | ConvertFrom-Json
+                Assert-Equal $document.resources.resources[0].uri "morrowind://memory/index.json" "Concrete resources retained."
+                Assert-Equal $document.resource_templates.resourceTemplates[0].name "memory-entity" "Templates stored separately."
+                if ($Mode -eq "discovery-watch") {
+                    Assert-Equal $document.notifications.Count 1 "One list-change notification retained."
+                    Assert-Equal $document.notifications[0].notification.method "notifications/resources/list_changed" "Matching notification recorded."
+                    Assert-Equal $document.notifications[0].refreshed.resources[0].name "refreshed" "Updated concrete resource list retained."
+                }
+                else { Assert-Equal $document.notifications.Count 0 "No watcher requested." }
+            }
+        }
+        else {
+            Assert-Equal $process.ExitCode 1 "Failure must be nonzero."
+            if ($Mode -eq "discovery-delete-error") {
+                Assert-Equal (Test-Path -LiteralPath $OutputPath) $true "Saved discovery remains available after cleanup failure."
+                $document = Get-Content -LiteralPath $OutputPath -Raw | ConvertFrom-Json
+                Assert-Equal $document.session_id $sessionId "Saved discovery belongs to this failed-cleanup run."
+                Assert-Equal ($errorOutput.Contains("Session cleanup failed")) $true "Cleanup-only failure is explicit."
+            }
+            else { Assert-Equal $output "" "Failure must not emit JSON or diagnostics on stdout." }
+            Assert-Equal ([string]::IsNullOrWhiteSpace($errorOutput)) $false "Explicit error retained."
+            if ($Mode -eq "discovery-double-error") {
+                Assert-Equal ($errorOutput.Contains("primary discovery fixture failure")) $true "Primary error is preserved."
+                Assert-Equal ($errorOutput.Contains("Session cleanup failed")) $true "Cleanup error is appended."
+                Assert-Equal ($errorOutput.IndexOf("primary discovery fixture failure") -lt $errorOutput.IndexOf("Session cleanup failed")) $true "Primary error precedes cleanup error."
+            }
+            if ($Mode -eq "discovery-watch-error") {
+                Assert-Equal ($errorOutput.Contains("watch refresh fixture failure")) $true "Watch refresh error is retained."
+            }
+        }
+        Write-Output "[PASSED] MCP resource operations $Mode"
+    }
+    finally {
+        if ($process.Id -and -not $process.HasExited) { $process.Kill($true); $process.WaitForExit() }
+        $process.Dispose()
+        foreach ($connection in $connections) { $connection.Dispose() }
+        $listener.Stop()
+    }
+}
+
+$outputPath = Join-Path ([System.IO.Path]::GetTempPath()) ("mwmcp-discovery-" + [guid]::NewGuid().ToString("N") + ".json")
+try {
+    foreach ($mode in @("success", "success", "discovery", "discovery-watch", "discovery-watch-error", "discovery-delete-error", "discovery-double-error", "missing-header", "multiple-header", "empty-header", "initialize-error", "notification-error", "http-error", "rpc-error", "invalid-json", "no-result", "wrong-id", "sse-response", "delete-error", "read-timeout", "delete-timeout")) {
+        Invoke-HttpFixture $mode $outputPath
+    }
+}
+finally {
+    if (Test-Path -LiteralPath $outputPath) { Remove-Item -LiteralPath $outputPath -Force }
+}
+
+Write-Output "[PASSED] MCP resource operations fixture"

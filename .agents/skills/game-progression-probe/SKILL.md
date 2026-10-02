@@ -24,6 +24,11 @@ description: "Start Morrowind from NEW GAME, discover how far current Morrowind 
 6. 状態変更操作の後は、操作結果だけで完了・失敗を判断せず、関連するfetch tool/resourceを再取得して操作前との差分と期待した状態変化を確認する。UI、notification、player、actor、reference、world、cell、inventory、journal、questなど、操作に関係する複数の観測を組み合わせる。
 7. 意味のある状態変化後と、危険・曖昧・終端の操作前に `mw-screenshot-save capture_with_ui=true` を取得する。成功した操作を、intent、operation、assertions、wait、observations、assessment、screenshots、notesを含むschema version 1 JSONとして `tests/logs/game_progression/` に記録する。
 
+## Optional Resource Read Helper
+
+For one-shot resource reads, [tests/mcp_read.ps1](../../../tests/mcp_read.ps1) is available with `-Uri <uri>`.
+It manages its own MCP session using HttpClient. Use is optional; Inspector CLI remains an alternative.
+
 ## 終了前チェック
 
 探索を終了または terminal state として記録する前に、次のチェックを順番に実施する。

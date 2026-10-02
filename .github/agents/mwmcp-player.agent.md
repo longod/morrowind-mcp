@@ -2,7 +2,7 @@
 description: "Play the game using Morrowind MCP and, when needed, record a reproducible JSON procedure in Progression Exploration Mode starting from NEW GAME. Autonomy levels 1–4 can be specified."
 name: "Morrowind MCP Player"
 tools: [vscode/askQuestions, execute, read, edit, web, 'morrowind-mcp/*', todo]
-model: ["GPT-5.6 Luna (copilot)", "GPT-5.6 Terra (copilot)", "GPT-5.6 Sol (copilot)", "Claude Opus 5 (copilot)", "Claude Fable 5 (copilot)"]
+model: ["GPT-6 Luna (copilot)"]
 agents: []
 user-invocable: true
 argument-hint: "Specify an autonomy level from 1 to 4 and your objective or request. Defaults to level 2."

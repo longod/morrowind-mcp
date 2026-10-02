@@ -183,7 +183,7 @@ Set `MWMCP_PYTHON_EXE` when Python 3.14 is not installed at the default uv-manag
 
 #### MCP Discovery
 
-Run [tests/mcp_discover.ps1](tests/mcp_discover.ps1) to create an independent Streamable HTTP session and write the current `initialize`, `tools/list`, `resources/list`, and `prompts/list` results:
+Run [tests/mcp_discover.ps1](tests/mcp_discover.ps1) to create an independent Streamable HTTP session and write the current `initialize`, `tools/list`, `resources/list`, `resources/templates/list`, and `prompts/list` results. URI templates are stored in `resource_templates`, separately from the concrete `resources` list:
 
 ```powershell
 .\tests\mcp_discover.ps1 -OutputPath .\tests\logs\mcp_discovery\initial.json
@@ -196,6 +196,24 @@ Use `-WatchSeconds` to keep its session-scoped SSE connection open. On a `*_list
 ```
 
 The script connects to an already running server and deletes its independent session when it exits; it does not launch or stop Morrowind.
+
+Session cleanup failure also produces a nonzero exit code, even if the discovery record has already been written. If discovery and cleanup both fail, the primary error is reported first, followed by the cleanup error.
+
+#### One-Shot Resource Reads
+
+[tests/mcp_read.ps1](tests/mcp_read.ps1) is an optional HttpClient helper for reading one resource from an already running server:
+
+```powershell
+.\tests\mcp_read.ps1 -Uri "morrowind://memory/index.json"
+```
+
+It resolves the endpoint through the shared configuration, initializes its own session, reads the requested URI, and deletes the session on exit. It does not accept or reuse a session ID. Inspector CLI remains an alternative; this helper requires PowerShell/.NET but not Node.js or Inspector.
+
+On success, stdout contains the JSON `resources/read` result (`contents`), without the JSON-RPC envelope. Failures are reported on stderr with a nonzero exit code. `-Uri` must be non-empty. `-TimeoutSeconds` defaults to 30 (range 1-300) and bounds each HTTP request, including session cleanup; it is not a total-run deadline. This helper supports this server's JSON POST responses, not SSE-formatted POST responses, and opens no notification stream.
+
+If session cleanup fails or times out, the read helper exits nonzero and does not output the result, even when the read itself succeeded.
+
+Run the focused, server-independent transport fixtures with `.\tests\mcp_resource_operations_fixture_test.ps1` in PowerShell 7 or later (`pwsh`).
 
 ### Transport behavior
 
