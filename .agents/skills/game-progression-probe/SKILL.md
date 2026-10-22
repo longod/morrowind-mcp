@@ -18,7 +18,7 @@ description: "Start Morrowind from NEW GAME, discover how far current Morrowind 
 2. 最初のMCP操作前に、`tests/mcp_discover.ps1 -OutputPath <run-directory>/initial-discovery.json` を実行する。現在の `tools/list`、`resources/list`、UIを確認する。promptsは無視し、過去の実行で観測したselector、待機条件、capabilityを再利用しない。初期観測後、最初の操作前に `tests/prepare_morrowind_input.ps1` を一度実行し、失敗時は探索を開始しない。
 3. 観測したメニューからNEW GAMEを選ぶ。saveをloadしない。利用可能なtoolまたはresourceを変え得る状態変更操作の前には、`-WatchSeconds` のdiscovery watcherを実行する。watcherが使えない場合は、操作後に新しいdiscovery snapshotを取得して記録する。
 4. NEW GAMEでゲーム状態が生成されたら、現在のUIと状態を観測し、候補toolに対して `mw-capabilities-fetch` を呼び、`morrowind://memory/index.json` を読む。関連するplayer、journal、quest、actor、dialogue、notification、objectiveの `links` を辿る。根拠、指示、目的、候補、判断をassessmentに記録する。Memory、UI、状態、capabilityは相互に補う証拠として扱い、空または取得不能なMemoryも黙って無視せず記録する。
-5. 観測、assessment、操作、再観測を一手ずつ繰り返す。各assessmentでは、現在の目的・進行状態・未達milestoneをSituation、観測事実と推論を分けた根拠をEvidence、現在観測できる対象・場所・公開toolに限った複数の候補をCandidate actions、選んだ候補と期待するmilestone・再観測条件をDecisionとして記録する。操作の待機条件は、その操作で期待する状態変化に対応させる。NPC発話、notification、questまたはcellの変化、曖昧な結果の後は、関連する証拠を再読する。notificationの`text`は意味のある根拠として扱うが、`source_menu`と`event`は出所情報としてのみ扱う。subscriptionが利用可能な場合は、現在必要なresourceだけを購読する。
+5. 観測、assessment、操作、再観測を一手ずつ繰り返す。各assessmentでは、現在の目的・進行状態・未達milestoneをSituation、観測事実と推論を分けた根拠をEvidence、現在観測できる対象・場所・公開toolに限った複数の候補をCandidate actions、選んだ候補と期待するmilestone・再観測条件をDecisionとして記録する。操作の待機条件は、その操作で期待する状態変化に対応させる。NPC発話、notification、questまたはcellの変化、曖昧な結果の後は、関連する証拠を再読する。notificationの`text`は意味のある根拠として扱うが、`source_menu`と`event`は出所情報としてのみ扱う。通常のMemory取得はone-shot readを使用する。notificationの証拠が必要な場合だけ、下記のObserver Lifecycleに従って現在必要なresourceを購読する。
 	- プレイヤーをNPC、reference、または観測済み座標へ移動させる場合は、まず`mw-route-navigate`を候補にし、到達後の位置・距離・対象を再観測する。`mw-player-action`による前後左右移動を第一候補にしてはならない。
 	- `mw-player-action`は、メニュー操作・activateなどの入力、`mw-route-navigate`が公開されていない場合、navigateが失敗または経路未解決になった場合、または最後の微調整に限定する。fallbackを選んだ理由をassessmentに記録する。
 6. 状態変更操作の後は、操作結果だけで完了・失敗を判断せず、関連するfetch tool/resourceを再取得して操作前との差分と期待した状態変化を確認する。UI、notification、player、actor、reference、world、cell、inventory、journal、questなど、操作に関係する複数の観測を組み合わせる。
@@ -26,8 +26,16 @@ description: "Start Morrowind from NEW GAME, discover how far current Morrowind 
 
 ## Optional Resource Read Helper
 
-For one-shot resource reads, [tests/mcp_read.ps1](../../../tests/mcp_read.ps1) is available with `-Uri <uri>`.
-It manages its own MCP session using HttpClient. Use is optional; Inspector CLI remains an alternative.
+resourceを一度だけ読み取る場合は、[tests/mcp_read.ps1](../../../tests/mcp_read.ps1) を `-Uri <uri>` 付きで使用できる。
+このスクリプトはHttpClientを使用し、専用のMCP sessionを作成・終了する。使用は任意であり、代わりにInspector CLIを使用してもよい。
+
+## Observer Lifecycle
+
+- [observerのライフサイクル契約](../../../docs/game-progression-testing.md#observer-lifecycle) に従う。通常のMemory取得にはone-shot sessionを使用する。動作中の受信処理がない状態で、購読だけを行うsessionを作成してはならない。
+- notificationの証拠が必要な場合は、`tests/mcp_discover.ps1 -WatchSeconds <bounded-seconds> -OutputPath <artifact>` をバックグラウンドのPowerShell jobで実行する。現在必要な公開resourceだけを `-SubscribeUri <published-uri>` で指定する。watcherは専用のsessionでSSEを受信し、serverからのpingに応答する。
+- 操作前に、jobが実行中であり、成果物に `watch_ready_at` が存在し、`error` と `watch_completed_at` が存在しないことを確認する。重要な操作の後にも正常動作を再確認する。jobの起動だけでは、受信準備の完了や監視の継続を証明できない。
+- 監視が失敗した場合、または監視期間が終了した場合は、新しいdiscovery snapshotを取得し、notificationの証拠を取得できなかった期間を記録する。その後、notificationの証拠が必要な操作を行う前に監視を再開する。期限切れのsession IDを再利用してはならない。
+- serverを停止する前に、実行時間を限定したjobの出力と成果物を回収する。途中までの成果物は失敗の証拠を保持するが、notificationを正常に監視できたことの証明にはならない。DELETEのHTTP 404はobserverの終了処理でのみ許容し、その他のエラーは引き続き報告する。
 
 ## 終了前チェック
 

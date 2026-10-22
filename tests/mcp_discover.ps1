@@ -1,12 +1,23 @@
 param(
     [ValidateRange(0, 3600)]
     [int]$WatchSeconds = 0,
-    [string]$OutputPath
+    [string]$OutputPath,
+    [string[]]$SubscribeUri = @()
 )
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $ScriptDir "mwmcp_config.ps1")
 . (Join-Path $ScriptDir "mcp_http_client.ps1")
+
+function Save-DiscoveryRecord {
+    param([object]$Discovery)
+
+    if ($OutputPath -and $Discovery) {
+        $directory = Split-Path -Parent $OutputPath
+        if ($directory) { $null = New-Item -ItemType Directory -Path $directory -Force }
+        $Discovery | ConvertTo-Json -Depth 64 | Set-Content -LiteralPath $OutputPath -Encoding UTF8
+    }
+}
 
 function Get-McpListSnapshot {
     param(
@@ -55,6 +66,12 @@ function Read-SseEvent {
 }
 
 try {
+    if ($SubscribeUri.Count -gt 0 -and $WatchSeconds -eq 0) {
+        throw "SubscribeUri requires WatchSeconds greater than zero. Use mcp_read.ps1 for one-shot reads."
+    }
+    foreach ($uri in $SubscribeUri) {
+        if ([string]::IsNullOrWhiteSpace($uri)) { throw "SubscribeUri must contain non-empty resource URIs." }
+    }
     $config = Get-MwmcpConfig
     $endpointUrl = $config.Connection.url
     $postClient = [System.Net.Http.HttpClient]::new()
@@ -66,6 +83,7 @@ try {
     $reader = $null
     $sessionId = $null
     $failure = $null
+    $discovery = $null
     try {
         $session = Start-McpSession -Client $postClient -Url $endpointUrl
         $initializeResponse = $session.Result
@@ -89,6 +107,7 @@ try {
             notifications = @()
         }
         $requestId += 4
+        Save-DiscoveryRecord $discovery
 
         if ($WatchSeconds -gt 0) {
             $sseRequest = New-McpRequest -Method "Get" -Url $endpointUrl -SessionId $sessionId -Body $null -Accept "text/event-stream"
@@ -99,12 +118,43 @@ try {
             $stream = $sseResponse.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
             $reader = [System.IO.StreamReader]::new($stream)
             $deadline = [datetime]::UtcNow.AddSeconds($WatchSeconds)
+            $discovery["subscriptions"] = @()
+            foreach ($uri in ($SubscribeUri | Select-Object -Unique)) {
+                $null = Send-McpRequest -Client $postClient -Url $endpointUrl -SessionId $sessionId -Message @{
+                    jsonrpc = "2.0"
+                    id = $requestId
+                    method = "resources/subscribe"
+                    params = @{ uri = $uri }
+                }
+                $requestId++
+                $discovery.subscriptions += $uri
+            }
+            $discovery["watch_ready_at"] = (Get-Date -Format o)
+            Save-DiscoveryRecord $discovery
 
             while ([datetime]::UtcNow -lt $deadline) {
                 $eventData = Read-SseEvent -Reader $reader -Deadline $deadline
                 if ($null -eq $eventData) { break }
                 $notification = $eventData | ConvertFrom-Json -ErrorAction Stop
+                if ($null -ne $notification.id -and $notification.method) {
+                    $reply = @{ jsonrpc = "2.0"; id = $notification.id }
+                    if ($notification.method -eq "ping") {
+                        $reply.result = @{}
+                    }
+                    else {
+                        $reply.error = @{ code = -32601; message = "Method not found" }
+                    }
+                    Send-McpNotification -Client $postClient -Url $endpointUrl -SessionId $sessionId -Message $reply
+                    $discovery["last_server_request"] = [ordered]@{
+                        observed_at = (Get-Date -Format o)
+                        request = $notification
+                        response = $reply
+                    }
+                    Save-DiscoveryRecord $discovery
+                    continue
+                }
                 $record = [ordered]@{ observed_at = (Get-Date -Format o); notification = $notification }
+                $discovery.notifications += $record
                 $listMethod = switch ($notification.method) {
                     "notifications/tools/list_changed" { "tools/list" }
                     "notifications/resources/list_changed" { "resources/list" }
@@ -115,15 +165,14 @@ try {
                     $record["refreshed"] = Get-McpListSnapshot -Client $postClient -Url $endpointUrl -SessionId $sessionId -RequestId $requestId -Method $listMethod
                     $requestId++
                 }
-                $discovery.notifications += [pscustomobject]$record
+                Save-DiscoveryRecord $discovery
             }
+            $discovery["watch_completed_at"] = (Get-Date -Format o)
         }
 
         $json = $discovery | ConvertTo-Json -Depth 64
         if ($OutputPath) {
-            $directory = Split-Path -Parent $OutputPath
-            if ($directory) { $null = New-Item -ItemType Directory -Path $directory -Force }
-            Set-Content -LiteralPath $OutputPath -Value $json -Encoding UTF8
+            Save-DiscoveryRecord $discovery
             Write-Host "[INFO] Discovery record: $OutputPath" -ForegroundColor Cyan
         }
         else {
@@ -138,7 +187,7 @@ try {
         if ($sseRequest) { $sseRequest.Dispose() }
         try {
             if ($postClient -and $sessionId) {
-                Stop-McpSession -Client $postClient -Url $endpointUrl -SessionId $sessionId
+                Stop-McpSession -Client $postClient -Url $endpointUrl -SessionId $sessionId -AllowMissing:($WatchSeconds -gt 0)
             }
         }
         catch {
@@ -151,7 +200,13 @@ try {
             if ($postClient) { $postClient.Dispose() }
         }
     }
-    if ($failure) { throw $failure }
+    if ($failure) {
+        if ($discovery) {
+            $discovery["error"] = $failure
+            Save-DiscoveryRecord $discovery
+        }
+        throw $failure
+    }
 }
 catch {
     Write-Error $_.Exception.Message

@@ -115,13 +115,15 @@ function Stop-McpSession {
     param(
         [System.Net.Http.HttpClient]$Client,
         [string]$Url,
-        [object]$SessionId
+        [object]$SessionId,
+        [switch]$AllowMissing
     )
 
     $request = New-McpRequest -Method Delete -Url $Url -SessionId $SessionId -Body $null -Accept "application/json"
     $response = $null
     try {
         $response = $Client.SendAsync($request).GetAwaiter().GetResult()
+        if ($AllowMissing -and $response.StatusCode -eq [System.Net.HttpStatusCode]::NotFound) { return }
         if ($response.StatusCode -ne [System.Net.HttpStatusCode]::NoContent) {
             throw "Session DELETE failed: HTTP $([int]$response.StatusCode)"
         }

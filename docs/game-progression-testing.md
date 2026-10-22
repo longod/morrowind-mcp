@@ -13,6 +13,28 @@ This workflow records how far an agent can progress from a NEW GAME using only t
 5. Do not load a save until NEW GAME has completed. A later load is a separately recorded action.
 6. Write the recording under `tests/logs/game_progression/`. Copy only stable recordings into a tracked scenario location when one is introduced.
 
+### Observer Lifecycle
+
+Use `tests/mcp_read.ps1 -Uri <published-uri>` for routine one-shot Memory reads. It creates and closes its own session. Do not create a separate subscription-only session: subscriptions do not keep an idle session alive, and reads through other sessions do not refresh it.
+
+When notification evidence is required, run the existing bounded discovery watcher in a background PowerShell job while gameplay continues. Subscribe only to currently published resources needed for that objective:
+
+```powershell
+$watchPath = Join-Path $runDirectory 'discovery-watch.json'
+$watcher = Start-Job -ArgumentList $PWD.Path,$watchPath -ScriptBlock {
+	param($root, $output)
+	& (Join-Path $root 'tests/mcp_discover.ps1') -WatchSeconds 90 -OutputPath $output -SubscribeUri 'morrowind://memory/index.json'
+}
+```
+
+- `-SubscribeUri` is optional and requires positive `-WatchSeconds`. Omit it when only list-change notifications are needed. Resource reads still begin at the live Memory root and follow its published links.
+- Before the relevant game action, inspect the output artifact for `watch_ready_at`, no `error`, and no `watch_completed_at`, and confirm the job is running. Starting a job alone does not prove the observer is ready. The artifact is rewritten as evidence arrives; retry a read if it overlaps a write.
+- The watcher opens SSE before subscribing and answers server `ping` requests on the same session. It records list-change notifications with refreshed lists, resource-update notifications, subscriptions, and the latest server-request response. Notification arrival does not replace fresh gameplay-state reads.
+- Check observer health after consequential actions. On failure or expiry of the bounded watch, take a new discovery snapshot, record the notification coverage gap, and start a new watcher before further actions that need notification evidence. Do not reuse an expired session ID.
+- Collect job output and the final artifact with `Receive-Job -Job $watcher -Wait`, then `Remove-Job -Job $watcher`. Choose bounded windows so they can finish before server shutdown; do not leave an hour-long job unattended or force-stop it as normal cleanup.
+- With `-OutputPath`, initial discovery and subsequent evidence are checkpointed. Failures remain nonzero and are recorded as `error` in the partial artifact; partial evidence is not a successful watch.
+- Watcher cleanup accepts DELETE HTTP 404 as already removed. Other cleanup errors remain failures. `Stop-McpSession` retains strict behavior by default; custom observer callers must explicitly use `-AllowMissing`. One-shot reads and one-shot discovery retain strict cleanup.
+
 ## Scenario Contract
 
 The schema is `tests/game_progression/scenario.schema.json`; the runner performs the stricter validation in `scenario.py`.
