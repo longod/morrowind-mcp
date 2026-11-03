@@ -168,10 +168,59 @@ def VerifyWalkOnlyRouteCrossesExteriorCell(endpoint: str, timeout: int, invoke, 
         CallTool(endpoint, timeout, invoke, log, "mw-route-navigate", {"action": "cancel_navigation"}, allow_error=True)
 
 
+def VerifyNavigationLifecycle(endpoint: str, timeout: int, invoke, evaluate, log) -> dict[str, Any]:
+    """Read shared state, explicitly require an observed menu pause, and match failed attempt IDs."""
+    def State():
+        return CallTool(endpoint, timeout, invoke, log, "mw-route-fetch", {"mode": "navigation"})["result"]["structuredContent"]["navigation"]
+
+    initial = State()
+    if initial["status"] != "idle" or initial["active"]:
+        raise RuntimeError(f"Newly loaded game retained navigation from an earlier scope: {initial}")
+    node = FindWalkingNode(endpoint, timeout, invoke, log, 1800, 3500)
+    first = NavigateToNode(endpoint, timeout, invoke, log, node)["result"]["structuredContent"]["navigation_id"]
+    menu_open = False
+    try:
+        CallTool(endpoint, timeout, invoke, log, "mw-player-action", {"action": "menuMode", "how": "tap"})
+        menu_open = True
+        player = CallTool(endpoint, timeout, invoke, log, "mw-player-fetch", {"detail_level": "minimal"})["result"]["structuredContent"]
+        paused = State()
+        pause_observed = player["menu_mode"] and paused["active"] and paused["status"] == "paused_menu"
+        if not pause_observed or paused["navigation_id"] != first:
+            raise RuntimeError(f"paused_menu was not observed for this route; pause verification is unmet: {paused}")
+    finally:
+        if menu_open:
+            CallTool(endpoint, timeout, invoke, log, "mw-player-action", {"action": "menuMode", "how": "tap"})
+        CallTool(endpoint, timeout, invoke, log, "mw-route-navigate", {"action": "cancel_navigation"}, allow_error=True)
+    terminal = State()
+    if terminal["active"] or terminal["status"] not in {"completed", "cancelled", "failed"} or terminal["navigation_id"] != first:
+        raise RuntimeError(f"Terminal navigation state was not retained: {terminal}")
+    second = NavigateToNode(endpoint, timeout, invoke, log, node)["result"]["structuredContent"]["navigation_id"]
+    if second == first or State()["navigation_id"] != second:
+        raise RuntimeError("A new navigation attempt did not replace the latest state.")
+    CallTool(endpoint, timeout, invoke, log, "mw-route-navigate", {"action": "cancel_navigation"}, allow_error=True)
+    invalid = CallTool(endpoint, timeout, invoke, log, "mw-route-fetch", {"mode": "navigation", "position_x": 0}, allow_error=True)
+    if invalid["result"].get("isError") is not True:
+        raise RuntimeError("Navigation mode accepted destination arguments.")
+    destination = node["destinations"][0]
+    marker = destination["marker_position"]
+    failure = CallTool(endpoint, timeout, invoke, log, "mw-route-navigate", {"action": "navigate",
+        "cell_id": destination["cell_id"], "position_x": marker["x"], "position_y": marker["y"], "position_z": marker["z"]}, allow_error=True)
+    failed_state = State()
+    failed_result = failure["result"].get("structuredContent", {})
+    if failure["result"].get("isError") is not True or not failed_result.get("navigation_id") or failed_result.get("movement_started") is not False:
+        raise RuntimeError(f"Cross-door navigation did not return an identified start failure: {failure}")
+    if failed_state["status"] != "failed" or failed_state["navigation_id"] != failed_result["navigation_id"] or failed_state["reason"] != failed_result["reason"]:
+        raise RuntimeError(f"Start failure was not retained under the same attempt: {failed_state}")
+    return {"initial": initial, "menu_state": paused, "paused_menu_observed": pause_observed,
+            "load_reset_observed": False, "load_reset_note": "Only fresh-load idle was exercised; reload during an active route remains unverified.",
+            "terminal": terminal, "failed_attempt": failed_state}
+
+
 SUITE = Suite(
     id="initial-navigate",
     save_name="initial0000",
     cases=(
+        Scenario("navigation-state-lifecycle", VerifyNavigationLifecycle),
         Scenario("walk-only-route-moves-player", VerifyWalkOnlyRouteMovesPlayer),
         Scenario("walk-only-route-crosses-exterior-cell", VerifyWalkOnlyRouteCrossesExteriorCell),
     ),

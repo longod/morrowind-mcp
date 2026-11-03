@@ -29,6 +29,23 @@ description: "Start Morrowind from NEW GAME, discover how far current Morrowind 
 resourceを一度だけ読み取る場合は、[tests/mcp_read.ps1](../../../tests/mcp_read.ps1) を `-Uri <uri>` 付きで使用できる。
 このスクリプトはHttpClientを使用し、専用のMCP sessionを作成・終了する。使用は任意であり、代わりにInspector CLIを使用してもよい。
 
+## 関連情報の取得と操作順序
+
+- 複数の関連Memoryを読む場合は、[tests/mcp_observe.ps1](../../../tests/mcp_observe.ps1) の `-SelectionJson` にrootから辿るリンク経路の配列を渡す。各区間は `rel` と、候補が複数ある場合の観測済み `uri` で選択する。文書名やcollectionを特別扱いせず、公開 `links` だけを辿る。新しい設定ファイルは必須にしない。
+- 例: `-SelectionJson '[[{"rel":"player"}],[{"rel":"player"},{"rel":"journal"}]]'`。特定NPCを読む場合は `actors` → `actor`（現在のindexで公開されているURIを指定）→ `dialogue` など、同じ仕組みで必要な経路だけ指定する。全NPCの履歴を毎回読み直さない。
+- この補助は呼び出し内だけsessionと共通経路を再利用し、最後に終了する。`-OutputPath <artifact>` で生の観測結果を保存できる。`complete=false`、未公開・曖昧なリンク、世代変更を確認し、部分結果を完全な観測として扱わない。同じ世代でも複数文書が同時刻のsnapshotであるとは限らない。
+- 現在の目的に合わせて観測を選ぶ。UI操作は対象メニューとplayer、会話は当該actorのdialogueと必要なjournal、移動はnavigation状態・player・目的のreferenceを中心にする。UIの候補には `mw-menu-fetch output_mode=actions`、文言の確認には現在の `menu_name` を使う。
+- 未知の操作対象を探す場合は `mw-reference-fetch category=["interactable"]` を優先する。3つのMWSE内部リストを横断した候補が、3D距離順の `references` として返る。人物だけなら `actors` を使用する。`supportsActivate` は操作成功の保証ではなく、距離・遮蔽物・鍵・進行条件は別に確認する。空の結果だけで対象が存在しないと断定しない。
+- category未指定は互換性のため従来の全カテゴリ取得であり、通常の初手には推奨しない。`nearby` はcell範囲であり半径指定ではない。候補は切り捨てられないが、読みやすさのための追加条件を推測で重ね続けない。
+- 移動開始後は `mw-route-fetch mode=navigation` の `navigation_id` と状態を読み、開始応答だけで到着としない。メニュー中も状態を読める。`paused_menu` と `failed` を区別し、移動中に同じ経路要求を繰り返さない。結果はサーバー共有の最新1件で、IDはsession所有権ではない。`completed` も水平距離による経路上の到着なので、操作対象・高さ・距離を再確認する。
+- NPCへの操作は、関連証拠取得 → 接近 → 現在のreferenceへlook → 最小限のtarget確認 → activate → 再観測の順にする。立位の生存NPCでは現在のmobileの移動衝突範囲中心（足元位置と高さの半分、`npc_collision_center`）を照準候補として優先する。これは描画meshへの命中を保証する点ではない。死体・転倒・気絶状態や寸法が取得不能の場合はscene bounds、頭などの既存候補へfallbackする。scene中心は歩行中に衝突範囲の包絡から外れた実測例があり、安定した身体中心とは仮定しない。遮蔽への自動切り替えや継続追尾は行わない。look後に大量のMemory取得を挟まず、歩行で外れた場合は現在の対象を再観測する。
+
+## 進行を妨げない記録
+
+- 進行判断を優先し、assessmentのSituation・Evidence・Candidate actions・Decisionは必要事項を短く残す。分岐、失敗、期待との差異だけを詳しく記述する。観測・判断・操作・再観測の順序自体は省略しない。
+- 観測補助の保存を使い、同じ応答を保存するためだけの呼び出しを追加しない。長い経緯やJSON整形はメニュー等の安全な区切りと終了時にまとめる。直接呼び出したMCP操作まで自動収集されるとは扱わず、実行した引数と実際の結果を記録する。
+- schema version 1、正確なoperation、効果に対応したassertionsとwait、必要なスクリーンショット、liveな完了確認は維持する。記録負担の軽減を理由に受入条件を弱めない。
+
 ## Observer Lifecycle
 
 - [observerのライフサイクル契約](../../../docs/game-progression-testing.md#observer-lifecycle) に従う。通常のMemory取得にはone-shot sessionを使用する。動作中の受信処理がない状態で、購読だけを行うsessionを作成してはならない。

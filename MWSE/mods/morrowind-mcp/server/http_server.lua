@@ -167,6 +167,10 @@ end
 ---@field nextSessionIndex integer
 ---@field pathfinding MCP.Pathfinding
 ---@field activeNavigator MCP.Navigator?
+---@field navigationState table?
+---@field navigationDestination table?
+---@field nextNavigationIndex integer
+---@field navigationId string?
 ---@field terrainGridManager MCP.TerrainGridManager
 ---@field visualizer MCP.NavigationVisualizer?
 local this = {}
@@ -192,6 +196,7 @@ function this.new(params)
     instance.pathfinding = pathfinding.new({ onChanged = RequestVisualizationRefresh })
     instance.terrainGridManager = terrainGridManager.new({ onChanged = RequestVisualizationRefresh })
     instance.activeNavigator = nil
+    instance.nextNavigationIndex = 0
     instance.sessions = {}
     instance.nextSessionIndex = 0
     instance.requestHandlers = {
@@ -263,12 +268,19 @@ function this:StartPlayerNavigation(destination)
     if self.activeNavigator then
         self.activeNavigator:Release()
     end
+    self.nextNavigationIndex = self.nextNavigationIndex + 1
+    self.navigationId = tostring(self.nextNavigationIndex)
+    local cell = destination.cell
+    self.navigationDestination = cell and { cell_id = cell.id, is_interior = cell.isInterior,
+        grid_x = not cell.isInterior and cell.gridX or nil, grid_y = not cell.isInterior and cell.gridY or nil } or nil
+    self.navigationState = nil
     local instance = nil ---@type MCP.Navigator?
     instance = navigator.new({
         pathfinding = self.pathfinding,
         onFinished = function(result)
             -- Ignore an older navigator that finished after a replacement already became active.
             if self.activeNavigator == instance then
+                self.navigationState = instance:GetState(false)
                 self.activeNavigator = nil
             end
             if config.notification.navigation then
@@ -284,12 +296,54 @@ function this:StartPlayerNavigation(destination)
         if self.activeNavigator == instance then
             self.activeNavigator = nil
         end
+        self.navigationState = instance:GetState(false)
+        self.navigationState.status = "failed"
+        self.navigationState.active = false
+        self.navigationState.reason = failure and failure.reason or
+            (self.navigationState.reason ~= "idle" and self.navigationState.reason) or "start_failed"
+        self.navigationState.message = message
+        failure = failure or {}
+        failure.navigationId = self.navigationId
+        failure.reason = self.navigationState.reason
         return false, message, nil, failure
     end
+    navigation.navigationId = self.navigationId
     if config.notification.navigation and navigation then
         mcpui.showNotifyMenu("Navigation started: following %d waypoints.", navigation.waypointCount)
     end
     return true, nil, navigation
+end
+
+--- Expose only the latest server-wide attempt; reading never changes movement or session ownership.
+---@return table
+function this:GetPlayerNavigationState()
+    local state = self.activeNavigator and self.activeNavigator:GetState(tes3.menuMode()) or nil
+    if not state and self.navigationState then
+        state = {}
+        for key, value in pairs(self.navigationState) do
+            state[key] = type(value) == "table" and table.copy(value) or value
+        end
+    end
+    state = state or { status = "idle", active = false }
+    state.navigation_id = self.navigationId
+    if self.navigationDestination then
+        state.destination_cell = jsonrpc.object(table.copy(self.navigationDestination))
+    end
+    if state.destination_position then
+        state.destination_position = jsonrpc.object(state.destination_position)
+    end
+    return jsonrpc.object(state)
+end
+
+--- Discard state and synthetic input across game scopes without retaining a navigator or history.
+function this:ResetPlayerNavigation()
+    if self.activeNavigator then
+        self.activeNavigator:Release()
+    end
+    self.activeNavigator = nil
+    self.navigationState = nil
+    self.navigationDestination = nil
+    self.navigationId = nil
 end
 
 --- Return whether the server currently owns a running player navigation route.
@@ -1151,6 +1205,9 @@ function this:OnToolsCall(params, request)
         HasActivePlayerNavigation = function()
             return self:HasActivePlayerNavigation()
         end,
+        GetPlayerNavigationState = function()
+            return self:GetPlayerNavigationState()
+        end,
         IsDestinationWalkable = function(start, destination)
             return self.pathfinding:FindPath(start, destination, { walkOnly = true }) ~= nil
         end,
@@ -1983,6 +2040,7 @@ function this:Start()
     event.register(tes3.event.enterFrame, self.enterFrameCallback)
 
     self.loadedCallback = function(e)
+        self:ResetPlayerNavigation()
         debugGeometryProbe.Remove()
         self:UpdateNavigationVisualizer(true)
         if tes3.worldController then
@@ -2059,10 +2117,7 @@ function this:Shutdown()
     self.resource:Release()
     self.resource = nil
 
-    if self.activeNavigator then
-        self.activeNavigator:Release()
-        self.activeNavigator = nil
-    end
+    self:ResetPlayerNavigation()
 
     debugGeometryProbe.Remove()
     self:ReleaseNavigationVisualizer()

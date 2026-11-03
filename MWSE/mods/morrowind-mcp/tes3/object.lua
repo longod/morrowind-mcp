@@ -2218,6 +2218,48 @@ function this.tes3race(i, o)
     return o
 end
 
+--- Copy existing finite scene-sphere bounds for full serialization and look-point selection.
+---@param reference tes3reference
+---@return MCP.AnyMap?
+function this.SceneBounds(reference)
+    local node = reference.sceneNode
+    local center = node and node.worldBoundOrigin
+    local radius = node and node.worldBoundRadius
+    local function IsFinite(value)
+        return type(value) == "number" and value == value and math.abs(value) < math.huge
+    end
+    if not center or not IsFinite(center.x) or not IsFinite(center.y) or not IsFinite(center.z) or
+        not IsFinite(radius) or radius < 0 then
+        return nil
+    end
+    return jsonrpc.object({ kind = "scene_sphere", center = jsonrpc.object({ x = center.x, y = center.y, z = center.z }), radius = radius })
+end
+
+--- Snapshot the actor collision dimensions directly, without the generic mobile-object serializer.
+---@param reference tes3reference
+---@return MCP.AnyMap?
+function this.ActorCollisionBounds(reference)
+    local mobile = reference.mobile
+    if not mobile or not mobile:isValid() then
+        return nil
+    end
+    local position, size, height = mobile.position, mobile.boundSize2D, mobile.height
+    local function IsFinite(value)
+        return type(value) == "number" and value == value and math.abs(value) < math.huge
+    end
+    if not position or not size or not IsFinite(position.x) or not IsFinite(position.y) or
+        not IsFinite(position.z) or not IsFinite(size.x) or not IsFinite(size.y) or not IsFinite(height) or
+        size.x <= 0 or size.y <= 0 or height <= 0 then
+        return nil
+    end
+    return jsonrpc.object({
+        kind = "mobile_actor_collision_dimensions",
+        position = jsonrpc.object({ x = position.x, y = position.y, z = position.z }),
+        bound_size_2d = jsonrpc.object({ x = size.x, y = size.y }),
+        height = height,
+    })
+end
+
 ---@param i tes3reference?
 ---@param o MCP.AnyMap?
 ---@return MCP.AnyMap?
@@ -2234,6 +2276,10 @@ function this.tes3reference(i, o)
     -- o.animationData = i.animationData -- TODO
     -- o.attachments = i.attachments --TODO
     o.baseObject = tes3object(i.baseObject)
+    o.bounds = this.SceneBounds(i)
+    if i.object and (i.object.objectType == tes3.objectType.npc or i.object.objectType == tes3.objectType.creature) then
+        o.collisionBounds = this.ActorCollisionBounds(i)
+    end
     -- o.bodyPartManager = i.bodyPartManager -- TODO
     o.cell = this.tes3cell(i.cell)
     -- o.context = i.context

@@ -305,6 +305,13 @@ function this:DestinationSummary(value)
     })
 end
 
+--- Use the same validated existing bounds as the full serializer without recalculating geometry.
+---@param reference tes3reference
+---@return table?
+function this.SceneBounds(reference)
+    return object.SceneBounds(reference)
+end
+
 ---@param reference tes3reference?
 ---@return MCP.AnyMap?
 function this:Reference(reference)

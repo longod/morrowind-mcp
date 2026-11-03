@@ -1,6 +1,7 @@
 """Run every remaining read-only common case after loading initial0000."""
 
-from case_api import Run, Suite
+from case_api import Run, Scenario, Suite
+from cases.reference_observation import ObserveNpcBounds, VerifyMemoryObserver, VerifyReferenceDiscovery
 
 
 SUITE = Suite(
@@ -14,6 +15,9 @@ SUITE = Suite(
         Run("reference-fetch-minimal"),
         Run("reference-fetch-standard"),
         Run("route-fetch"),
+        Scenario("reference-discovery-contract", VerifyReferenceDiscovery),
+        Scenario("npc-bounds-snapshots", ObserveNpcBounds),
+        Scenario("selective-memory-observer", VerifyMemoryObserver),
         Run("target-fetch"),
         Run("world-fetch"),
         Run("memory-player-index-read"),

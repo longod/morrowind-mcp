@@ -46,14 +46,18 @@ function this.new(params)
         description =
         "Fetch travel transitions that are reachable on foot from the player's current position, and whether an optional destination is walkable. " ..
         "Travel nodes include reference_id, kind, source_cell_id, position, destinations with cell_id and marker_position, target_relation, walk_distance, and route_node_count. " ..
-        "Travel transitions currently come from doors leading to another cell. This tool does not move the player.",
+        "Travel transitions currently come from doors leading to another cell. " ..
+        "mode=navigation reads the latest server-wide navigation state, including terminal results, even in menu mode. " ..
+        "completed retains the existing horizontal waypoint arrival criterion; it does not guarantee interaction range, height, or visibility. This tool does not move the player.",
         inputSchema = jsonrpc.InputSchema({
+            mode = jsonrpc.UntitledSingleSelectEnumSchema({ "routes", "navigation" }, "Mode", "Read reachable routes or the latest navigation state. Destination arguments apply only to routes.", "routes"),
             position_x = jsonrpc.NumberSchema("Destination X", "Optional destination X coordinate in world space, in Morrowind game units."),
             position_y = jsonrpc.NumberSchema("Destination Y", "Optional destination Y coordinate in world space, in Morrowind game units."),
             position_z = jsonrpc.NumberSchema("Destination Z", "Optional destination Z coordinate in world space, in Morrowind game units."),
             cell_id = jsonrpc.StringSchema("Destination Cell", "Optional cell containing the destination.", nil, 64),
         }),
         outputSchema = jsonrpc.OutputSchema({
+            navigation = jsonrpc.JsonObjectSchema(),
             destination_walkable = jsonrpc.BooleanSchema("Destination Walkable", "Whether the optional destination has a known walk-only route."),
             travel_nodes = jsonrpc.JsonArraySchema(),
         }),
@@ -70,6 +74,15 @@ function this:CanExecute(arguments, context)
     local ok, reason = availability.IsInGame()
     if not ok then
         return false, reason
+    end
+    if arguments["mode"] == "navigation" then
+        if context and context.GetPlayerNavigationState then
+            return true
+        end
+        return false, availability.Unavailable(availability.reason.navigation_unavailable, {
+            unavailableBecause = "Navigation state services are unavailable.",
+            availableWhen = "The server provides navigation state services.",
+        })
     end
     ok, reason = availability.NotInMenuMode()
     if not ok then
@@ -94,6 +107,11 @@ function this:Validate(params)
     end
     local arguments = params.arguments or {}
     local hasDestination = arguments["cell_id"] ~= nil or arguments["position_x"] ~= nil or arguments["position_y"] ~= nil or arguments["position_z"] ~= nil
+    if hasDestination and arguments["mode"] == "navigation" then
+        table.insert(result.errors, { path = "$", message = "Destination arguments are only valid in routes mode." })
+        result.valid = false
+        return result
+    end
     if hasDestination then
         for _, name in ipairs({ "position_x", "position_y", "position_z" }) do
             if arguments[name] == nil then
@@ -110,6 +128,12 @@ end
 ---@param context MCP.ToolExecutionContext?
 ---@return MCP.CallToolResult
 function this:Execute(arguments, context)
+    if arguments["mode"] == "navigation" then
+        if not context or not context.GetPlayerNavigationState then
+            return jsonrpc.CallToolResult(jsonrpc.TextContent("Navigation state services are unavailable."), nil, true)
+        end
+        return jsonrpc.CallToolResult(nil, jsonrpc.object({ navigation = context.GetPlayerNavigationState() }))
+    end
     if not context or not context.IsDestinationWalkable or not context.FindReachableTravelNodes then
         return jsonrpc.CallToolResult(jsonrpc.TextContent("Route discovery is unavailable on this server."), nil, true)
     end

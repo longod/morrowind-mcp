@@ -183,6 +183,7 @@ function this.Test()
         unitwind:expect(message).toBe("Unable to hold the configured forward action.")
         unitwind:expect(table.size(finished)).toBe(1)
         unitwind:expect(finished[1].status).toBe("failed")
+        unitwind:expect(instance:GetState().reason).toBe("input_unavailable")
     end)
 
     unitwind:test("Navigation fails after the configured duration without sufficient movement", function()
@@ -204,7 +205,34 @@ function this.Test()
         unitwind:expect(instance.isActive).toBe(false)
         unitwind:expect(instance.result.status).toBe("failed")
         unitwind:expect(instance.result.message:find("player position", 1, true) ~= nil).toBe(true)
+        unitwind:expect(instance:GetState().reason).toBe("no_progress")
         unitwind:expect(released).toBe(1)
+    end)
+
+    unitwind:test("State snapshots distinguish menu pause and retain detached terminal progress", function()
+        local player = { position = { x = 10, y = 0, z = 0 } }
+        unitwind:mock(tes3, "player", player)
+        local instance = navigator.new({ pathfinding = Graph({ walk = 1 }) })
+        unitwind:expect(instance:GetState().status).toBe("idle")
+        instance.waypoints = { { position = { x = 100, y = 0, z = 20 } } }
+        instance.isActive = true
+        instance.stuckElapsedSeconds = 4
+        unitwind:expect(instance:GetState(false).status).toBe("moving")
+        local paused = instance:GetState(true)
+        unitwind:expect(paused.status).toBe("paused_menu")
+        unitwind:expect(paused.active).toBe(true)
+        unitwind:expect(paused.remaining_distance_xy).toBe(90)
+        for _, status in ipairs({ "completed", "cancelled", "failed" }) do
+            instance.terminalState = nil
+            instance.stuckElapsedSeconds = 4
+            instance:Finish(status, "test result")
+            player.position.x = 999
+            local result = instance:GetState(true)
+            unitwind:expect(result.status).toBe(status)
+            unitwind:expect(result.stalled_seconds).toBe(4)
+            result.destination_position.x = -1
+            unitwind:expect(instance:GetState().destination_position.x).toBe(100)
+        end
     end)
 
     unitwind:test("Sufficient movement resets the navigation stuck timer", function()

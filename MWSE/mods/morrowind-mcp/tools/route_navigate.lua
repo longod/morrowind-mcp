@@ -35,6 +35,7 @@ end
 ---@return MCP.CallToolResult
 local function NavigationStartFailure(message, failure)
     return jsonrpc.CallToolResult(jsonrpc.TextContent(message), jsonrpc.object({
+        navigation_id = failure and failure.navigationId or nil,
         reason = failure and failure.reason or nil,
         movement_started = false,
         travel_nodes = SerializeTravelNodes(failure and failure.travelNodes or nil),
@@ -65,6 +66,7 @@ function this.new(params)
             cell_id = jsonrpc.StringSchema("Destination Cell", "Optional cell containing the destination.", nil, 64),
         }, jsonrpc.array({ "action" })),
         outputSchema = jsonrpc.OutputSchema({
+            navigation_id = jsonrpc.StringSchema("Navigation ID", "Identifies the latest server-wide navigation attempt; not a session ownership token."),
             route_node_count = jsonrpc.NumberSchema("Route Node Count", "Number of pathgrid nodes in the started route.", 1),
             waypoint_count = jsonrpc.NumberSchema("Waypoint Count", "Number of waypoints in the started route.", 1),
             reason = jsonrpc.StringSchema("Reason", "Why navigation did not start."),
@@ -166,6 +168,7 @@ function this:Execute(arguments, context)
             return NavigationStartFailure(message or "Failed to start route navigation.", failure)
         end
         return jsonrpc.CallToolResult(jsonrpc.TextContent("Route navigation started."), jsonrpc.object({
+            navigation_id = navigation and navigation.navigationId or nil,
             route_node_count = navigation and navigation.routeNodeCount or nil,
             waypoint_count = navigation and navigation.waypointCount or nil,
         }), false)

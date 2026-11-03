@@ -74,13 +74,14 @@ function Send-McpRequest {
         [Parameter(Mandatory = $true)][System.Net.Http.HttpClient]$Client,
         [Parameter(Mandatory = $true)][string]$Url,
         [object]$SessionId,
-        [Parameter(Mandatory = $true)][hashtable]$Message
+        [Parameter(Mandatory = $true)][hashtable]$Message,
+        [System.Threading.CancellationToken]$CancellationToken = [System.Threading.CancellationToken]::None
     )
 
     $request = New-McpRequest -Method Post -Url $Url -SessionId $SessionId -Body ($Message | ConvertTo-Json -Depth 32 -Compress)
     $response = $null
     try {
-        $response = $Client.SendAsync($request).GetAwaiter().GetResult()
+        $response = $Client.SendAsync($request, $CancellationToken).GetAwaiter().GetResult()
         return Get-McpResponseResult -Response $response -Message $Message
     }
     finally {
@@ -94,13 +95,14 @@ function Send-McpNotification {
         [Parameter(Mandatory = $true)][System.Net.Http.HttpClient]$Client,
         [Parameter(Mandatory = $true)][string]$Url,
         [Parameter(Mandatory = $true)][object]$SessionId,
-        [Parameter(Mandatory = $true)][hashtable]$Message
+        [Parameter(Mandatory = $true)][hashtable]$Message,
+        [System.Threading.CancellationToken]$CancellationToken = [System.Threading.CancellationToken]::None
     )
 
     $request = New-McpRequest -Method Post -Url $Url -SessionId $SessionId -Body ($Message | ConvertTo-Json -Depth 32 -Compress)
     $response = $null
     try {
-        $response = $Client.SendAsync($request).GetAwaiter().GetResult()
+        $response = $Client.SendAsync($request, $CancellationToken).GetAwaiter().GetResult()
         if ($response.StatusCode -ne [System.Net.HttpStatusCode]::Accepted) {
             throw "MCP notification $($Message.method) failed: HTTP $([int]$response.StatusCode)"
         }
@@ -138,7 +140,8 @@ function Start-McpSession {
     param(
         [Parameter(Mandatory = $true)][System.Net.Http.HttpClient]$Client,
         [Parameter(Mandatory = $true)][string]$Url,
-        [string]$ClientName = "morrowind-mcp-discover"
+        [string]$ClientName = "morrowind-mcp-discover",
+        [System.Threading.CancellationToken]$CancellationToken = [System.Threading.CancellationToken]::None
     )
 
     $message = @{
@@ -155,7 +158,7 @@ function Start-McpSession {
     $response = $null
     $sessionId = $null
     try {
-        $response = $Client.SendAsync($request).GetAwaiter().GetResult()
+        $response = $Client.SendAsync($request, $CancellationToken).GetAwaiter().GetResult()
         if ($response.StatusCode -ne [System.Net.HttpStatusCode]::OK) {
             throw "Initialize failed: HTTP $([int]$response.StatusCode)"
         }

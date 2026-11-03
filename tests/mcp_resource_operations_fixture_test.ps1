@@ -87,7 +87,18 @@ function Invoke-HttpFixture([string]$Mode, [string]$OutputPath) {
     $process.StartInfo.RedirectStandardError = $true
     $process.StartInfo.RedirectStandardInput = $true
     foreach ($argument in @("-NoProfile", "-NonInteractive", "-File")) { $process.StartInfo.ArgumentList.Add($argument) }
-    if ($Mode.StartsWith("discovery")) {
+    if ($Mode.StartsWith("observe")) {
+        $process.StartInfo.ArgumentList.Add((Join-Path $PSScriptRoot "mcp_observe.ps1"))
+        $process.StartInfo.ArgumentList.Add("-SelectionJson")
+        $selectorUri = if ($Mode -eq "observe-missing") { ',"uri":"morrowind://memory/not-published.json"' } elseif ($Mode -eq "observe-ambiguous") { "" } else { ',"uri":"morrowind://memory/future/leaf.json"' }
+        $pathJson = '[{"rel":"future"},{"rel":"entry"' + $selectorUri + '}]'
+        $process.StartInfo.ArgumentList.Add("[$pathJson,$pathJson]")
+        $process.StartInfo.ArgumentList.Add("-OutputPath")
+        $process.StartInfo.ArgumentList.Add($OutputPath)
+        $process.StartInfo.ArgumentList.Add("-TimeoutSeconds")
+        $process.StartInfo.ArgumentList.Add("1")
+    }
+    elseif ($Mode.StartsWith("discovery")) {
         $process.StartInfo.ArgumentList.Add((Join-Path $PSScriptRoot "mcp_discover.ps1"))
         $process.StartInfo.ArgumentList.Add("-OutputPath")
         $process.StartInfo.ArgumentList.Add($OutputPath)
@@ -124,6 +135,12 @@ function Invoke-HttpFixture([string]$Mode, [string]$OutputPath) {
             "discovery-watch-expired" { 9 }
             "discovery-watch-disconnect" { 8 }
             "discovery-missing-session" { 7 }
+            "observe-success" { 7 }
+            "observe-missing" { 6 }
+            "observe-ambiguous" { 6 }
+            "observe-generation" { 6 }
+            "observe-error" { 8 }
+            "observe-timeout" { 6 }
             { $_ -in @("missing-header", "multiple-header", "empty-header") } { 1 }
             "initialize-error" { 2 }
             "notification-error" { 3 }
@@ -202,10 +219,11 @@ function Invoke-HttpFixture([string]$Mode, [string]$OutputPath) {
                 Assert-Equal $message.params.uri "morrowind://memory/index.json" "Subscribe only to requested resource."
                 Assert-Equal $methods.Contains("GET") $true "Open SSE before subscribing."
             }
-            if ($method -eq "resources/read") {
+            if ($method -eq "resources/read" -and -not $Mode.StartsWith("observe")) {
                 Assert-Equal $message.params.uri "morrowind://memory/index.json" "Forward requested URI."
             }
-            if (($Mode -eq "read-timeout" -and $method -eq "resources/read") -or ($Mode -eq "delete-timeout" -and $isDelete)) {
+            if (($Mode -eq "read-timeout" -and $method -eq "resources/read") -or ($Mode -eq "delete-timeout" -and $isDelete) -or
+                ($Mode -eq "observe-timeout" -and $message.params.uri -eq "morrowind://memory/future/leaf.json")) {
                 continue
             }
             $status = 200
@@ -221,6 +239,25 @@ function Invoke-HttpFixture([string]$Mode, [string]$OutputPath) {
                 default { @{} }
             }
             $responseBody = @{ jsonrpc = "2.0"; id = $message.id; result = $result } | ConvertTo-Json -Depth 16 -Compress
+            if ($Mode.StartsWith("observe") -and $method -eq "resources/read") {
+                $uri = $message.params.uri
+                $memory = @{schema_version=1;scope=@{generation=1};data=@{fixture=$true};links=@()}
+                if ($uri -eq "morrowind://memory/index.json") {
+                    $memory.links = @(@{rel="future";uri="morrowind://memory/future/index.json"})
+                }
+                elseif ($uri -eq "morrowind://memory/future/index.json") {
+                    $memory.links = @(@{rel="entry";uri="morrowind://memory/future/leaf.json"},@{rel="entry";uri="morrowind://memory/future/other.json"})
+                }
+                elseif ($uri -eq "morrowind://memory/future/leaf.json") {
+                    if ($Mode -eq "observe-generation") { $memory.scope.generation = 2 }
+                }
+                else { throw "Unexpected observer URI: $uri" }
+                $result = @{contents=@(@{uri=$uri;mimeType="application/json";text=($memory | ConvertTo-Json -Depth 12 -Compress)})}
+                $responseBody = @{jsonrpc="2.0";id=$message.id;result=$result} | ConvertTo-Json -Depth 16 -Compress
+                if ($Mode -eq "observe-error" -and $uri -eq "morrowind://memory/future/leaf.json") {
+                    $responseBody = @{jsonrpc="2.0";id=$message.id;error=@{code=-32603;message="observer leaf failure"}} | ConvertTo-Json -Compress
+                }
+            }
             if ($method -eq "initialize") {
                 $extraHeaders = "MCP-Session-Id: $sessionId`r`n"
                 if ($Mode -eq "missing-header") { $extraHeaders = "" }
@@ -275,6 +312,42 @@ function Invoke-HttpFixture([string]$Mode, [string]$OutputPath) {
         if (-not $process.WaitForExit(10000)) { throw "${Mode}: child failed to exit within deadline." }
         $output = $stdout.GetAwaiter().GetResult()
         $errorOutput = $stderr.GetAwaiter().GetResult()
+        if ($Mode.StartsWith("observe")) {
+            $document = $output | ConvertFrom-Json
+            $artifact = Get-Content -LiteralPath $OutputPath -Raw | ConvertFrom-Json
+            Assert-Equal ($methods[0..1] -join ',') "initialize,notifications/initialized" "One observer session initialized."
+            Assert-Equal $methods[$methods.Count - 1] "DELETE" "Observer always closes its session."
+            Assert-Equal $artifact.documents[0].uri "morrowind://memory/index.json" "Observation begins at live root."
+            Assert-Equal ($null -ne $artifact.documents[0].response) $true "Raw response saved."
+            Assert-Equal ($null -eq $document.documents[0].response) $true "Console output omits raw duplication."
+            Assert-Equal $errorOutput "" "Observer failures use structured output."
+            if ($Mode -eq "observe-success") {
+                Assert-Equal $process.ExitCode 0 "Observer succeeds."
+                Assert-Equal $document.complete $true "All requested paths resolved."
+                Assert-Equal $artifact.documents.Count 4 "Shared parents and leaf read once, root rechecked."
+                Assert-Equal ($artifact.documents.uri -join ',') "morrowind://memory/index.json,morrowind://memory/future/index.json,morrowind://memory/future/leaf.json,morrowind://memory/index.json" "Generic live-link traversal."
+            }
+            else {
+                Assert-Equal $process.ExitCode 1 "Partial observation fails explicitly."
+                Assert-Equal $document.complete $false "Partial result is not complete."
+                if ($Mode -in @("observe-missing", "observe-ambiguous")) {
+                    $reason = if ($Mode -eq "observe-missing") { "unpublished" } else { "ambiguous" }
+                    Assert-Equal $document.missing_links[0].reason $reason "Missing and ambiguous links distinguished."
+                    Assert-Equal $artifact.documents.Count 3 "No speculative child reads."
+                }
+                if ($Mode -eq "observe-generation") {
+                    Assert-Equal $artifact.documents.Count 3 "Scope change stops further traversal."
+                    Assert-Equal ($document.errors[0].message.Contains("generation changed")) $true "Scope change recorded."
+                }
+                if ($Mode -eq "observe-error") {
+                    Assert-Equal $document.errors.Count 2 "Independent selections retain errors."
+                    Assert-Equal $artifact.documents[-1].uri "morrowind://memory/index.json" "Root rechecked after branch failure."
+                }
+                if ($Mode -eq "observe-timeout") { Assert-Equal $document.errors.Count 2 "Deadline failure and final root failure retained." }
+            }
+            Write-Output "[PASSED] MCP resource operations $Mode"
+            return
+        }
         $expectedMethods = if ($Mode.StartsWith("discovery-watch")) {
             $watchMethods = "initialize,notifications/initialized,tools/list,resources/list,resources/templates/list,prompts/list,GET,"
             if ($Mode -eq "discovery-watch-subscribe") { $watchMethods += "resources/subscribe," }
@@ -384,7 +457,7 @@ function Invoke-HttpFixture([string]$Mode, [string]$OutputPath) {
 
 $outputPath = Join-Path ([System.IO.Path]::GetTempPath()) ("mwmcp-discovery-" + [guid]::NewGuid().ToString("N") + ".json")
 try {
-    foreach ($mode in @("success", "success", "discovery", "discovery-watch", "discovery-watch-ping", "discovery-watch-subscribe", "discovery-watch-expired", "discovery-watch-disconnect", "discovery-missing-session", "discovery-watch-error", "discovery-delete-error", "discovery-double-error", "missing-header", "multiple-header", "empty-header", "initialize-error", "notification-error", "http-error", "rpc-error", "invalid-json", "no-result", "wrong-id", "sse-response", "delete-error", "read-timeout", "delete-timeout")) {
+    foreach ($mode in @("observe-success", "observe-missing", "observe-ambiguous", "observe-generation", "observe-error", "observe-timeout", "success", "success", "discovery", "discovery-watch", "discovery-watch-ping", "discovery-watch-subscribe", "discovery-watch-expired", "discovery-watch-disconnect", "discovery-missing-session", "discovery-watch-error", "discovery-delete-error", "discovery-double-error", "missing-header", "multiple-header", "empty-header", "initialize-error", "notification-error", "http-error", "rpc-error", "invalid-json", "no-result", "wrong-id", "sse-response", "delete-error", "read-timeout", "delete-timeout")) {
         Invoke-HttpFixture $mode $outputPath
     }
 }

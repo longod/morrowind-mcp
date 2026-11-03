@@ -21,8 +21,10 @@ local stuckMovementDistance = 16
 ---@class MCP.NavigatorStartResult
 ---@field routeNodeCount integer
 ---@field waypointCount integer
+---@field navigationId string?
 
 ---@class MCP.NavigatorStartFailure
+---@field navigationId string?
 ---@field reason "requires_travel_activation"|"no_path"
 ---@field travelNodes MCP.PathfindingTravelNode[]
 
@@ -39,6 +41,7 @@ local stuckMovementDistance = 16
 ---@field keyDownCallback fun(e: keyDownEventData)?
 ---@field lastProgressPosition MCP.PathfindingPosition?
 ---@field stuckElapsedSeconds number
+---@field terminalState table?
 local this = {}
 
 --- Copy a position so navigation remains valid if the graph is refreshed during movement.
@@ -100,7 +103,13 @@ end
 --- Stop navigation and remove every event callback before returning a terminal result.
 ---@param status "completed"|"cancelled"|"failed"
 ---@param message string
-function this:Finish(status, message)
+---@param reason string?
+function this:Finish(status, message, reason)
+    self.terminalState = self:GetState(false)
+    self.terminalState.status = status
+    self.terminalState.active = false
+    self.terminalState.message = message
+    self.terminalState.reason = reason or status
     if self.simulateCallback then
         event.unregister(tes3.event.simulate, self.simulateCallback)
         self.simulateCallback = nil
@@ -119,6 +128,31 @@ function this:Finish(status, message)
     if self.onFinished then
         self.onFinished(self.result)
     end
+end
+
+--- Return a detached snapshot; terminal progress is frozen before input and counters are released.
+---@param inMenu boolean?
+---@return table
+function this:GetState(inMenu)
+    if self.terminalState then
+        local output = {}
+        for key, value in pairs(self.terminalState) do
+            output[key] = key == "destination_position" and CopyPosition(value) or value
+        end
+        return output
+    end
+    local count = table.size(self.waypoints)
+    local destination = self.waypoints[count]
+    local player = tes3.player
+    return {
+        status = self.isActive and (inMenu and "paused_menu" or "moving") or "idle",
+        active = self.isActive,
+        waypoint_index = count > 0 and math.min(self.waypointIndex, count) or nil,
+        waypoint_count = count > 0 and count or nil,
+        destination_position = destination and CopyPosition(destination.position) or nil,
+        remaining_distance_xy = destination and player and HorizontalDistance(player.position, destination.position) or nil,
+        stalled_seconds = self.stuckElapsedSeconds,
+    }
 end
 
 --- Cancel the active route because a caller or the player interrupted it.
@@ -211,6 +245,7 @@ function this:StartRoute(waypoints, routeNodeCount)
     self.waypoints = copiedWaypoints
     self.waypointIndex = 1
     self.result = nil
+    self.terminalState = nil
     self.lastProgressPosition = CopyPosition(player.position)
     self.stuckElapsedSeconds = 0
     self.isActive = true
@@ -225,7 +260,7 @@ function this:StartRoute(waypoints, routeNodeCount)
     event.register(tes3.event.keyDown, self.keyDownCallback, { filter = cancelKeyCode })
     event.register(tes3.event.simulate, self.simulateCallback)
     if not self.controller:StartForward() then
-        self:Finish("failed", "Unable to hold the configured forward action.")
+        self:Finish("failed", "Unable to hold the configured forward action.", "input_unavailable")
         return false, "Unable to hold the configured forward action."
     end
     local destination = copiedWaypoints[table.size(copiedWaypoints)].position
@@ -247,7 +282,7 @@ function this:OnSimulate(e)
     local player = tes3.player
     local waypoint = self.waypoints[self.waypointIndex]
     if not player or not waypoint then
-        self:Finish("failed", "Player or waypoint became unavailable.")
+        self:Finish("failed", "Player or waypoint became unavailable.", "waypoint_unavailable")
         return
     end
 
@@ -258,7 +293,7 @@ function this:OnSimulate(e)
     else
         self.stuckElapsedSeconds = self.stuckElapsedSeconds + (e.delta or 0)
         if self.stuckElapsedSeconds >= stuckTimeoutSeconds then
-            self:Finish("failed", "Navigation stopped because the player position did not change enough.")
+            self:Finish("failed", "Navigation stopped because the player position did not change enough.", "no_progress")
             return
         end
     end

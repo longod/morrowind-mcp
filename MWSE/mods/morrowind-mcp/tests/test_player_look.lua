@@ -47,7 +47,82 @@ function this.Test()
         unitwind:expect(target.point.x).toBe(10)
     end)
 
-    unitwind:test("GetReferenceLookPoint prefers a loaded NPC head node", function()
+    unitwind:test("NPC collision center follows the actor instead of displaced scene or animated head bounds", function()
+        local mobilePosition = { x = 100, y = 200, z = 30 }
+        local reference = {
+            position = mobilePosition,
+            object = { objectType = tes3.objectType.npc },
+            mobile = { isValid = function() return true end, position = mobilePosition,
+                boundSize2D = { x = 58.56, y = 56.96 }, height = 133 },
+            sceneNode = { worldBoundOrigin = { x = 30, y = 200, z = 77 }, worldBoundRadius = 160 },
+            animationData = { headNode = { worldTransform = { translation = { x = 103, y = 202, z = 155 } } } },
+        }
+        local point, kind = playerLook.GetReferenceLookPoint(reference)
+        unitwind:expect(kind).toBe("npc_collision_center")
+        unitwind:expect(point.x).toBe(100)
+        unitwind:expect(point.y).toBe(200)
+        unitwind:expect(point.z).toBe(96.5)
+        mobilePosition.x = 140
+        local moved = playerLook.GetReferenceLookPoint(reference)
+        unitwind:expect(moved.x).toBe(140)
+        unitwind:expect(moved.z - mobilePosition.z).toBe(66.5)
+        point.x = -999
+        unitwind:expect(mobilePosition.x).toBe(140)
+    end)
+
+    unitwind:test("Dead and knocked-down NPCs retain posed scene-bounds aiming", function()
+        local reference = {
+            isDead = true, object = { objectType = tes3.objectType.npc },
+            mobile = { isValid = function() return true end, position = { x = 0, y = 0, z = 0 },
+                boundSize2D = { x = 58, y = 57 }, height = 133,
+                isDead = false, isKnockedDown = false, isKnockedOut = false },
+            sceneNode = { worldBoundOrigin = { x = 20, y = 0, z = 10 }, worldBoundRadius = 50 },
+        }
+        local point, kind = playerLook.GetReferenceLookPoint(reference)
+        unitwind:expect(kind).toBe("bounding_box_center")
+        unitwind:expect(point.z).toBe(10)
+        reference.isDead = false
+        for _, state in ipairs({ "isDead", "isKnockedDown", "isKnockedOut" }) do
+            reference.mobile[state] = true
+            local posed, posedKind = playerLook.GetReferenceLookPoint(reference)
+            unitwind:expect(posedKind).toBe("bounding_box_center")
+            unitwind:expect(posed.z).toBe(10)
+            reference.mobile[state] = false
+        end
+    end)
+
+    unitwind:test("GetReferenceLookPoint uses scene bounds when NPC collision dimensions are unavailable", function()
+        local center = { x = 4, y = 5, z = 6 }
+        local head = { translation = { x = 10, y = 20, z = 30 } }
+        local reference = {
+            position = { x = 1, y = 2, z = 3 },
+            object = { objectType = tes3.objectType.npc },
+            sceneNode = { worldBoundOrigin = center, worldBoundRadius = 40 },
+            animationData = { headNode = { worldTransform = head } },
+        }
+        local first, kind = playerLook.GetReferenceLookPoint(reference)
+        head.translation = { x = 30, y = 40, z = 50 }
+        local second = playerLook.GetReferenceLookPoint(reference)
+        unitwind:expect(kind).toBe("bounding_box_center")
+        unitwind:expect(first.z).toBe(6)
+        unitwind:expect(second.z).toBe(6)
+        first.z = 999
+        unitwind:expect(center.z).toBe(6)
+    end)
+
+    unitwind:test("Invalid NPC bounds fall back to the existing head candidate", function()
+        local reference = {
+            object = { objectType = tes3.objectType.npc },
+            sceneNode = { worldBoundOrigin = { x = 0 / 0, y = 0, z = 0 }, worldBoundRadius = 40 },
+            animationData = { headNode = { worldTransform = { translation = { x = 1, y = 2, z = 3 } } } },
+        }
+        local point, kind = playerLook.GetReferenceLookPoint(reference)
+        unitwind:expect(kind).toBe("npc_head")
+        unitwind:expect(point.z).toBe(3)
+        unitwind:expect(require("morrowind-mcp.tes3.object_summary").SceneBounds(reference)).toBe(nil)
+    end)
+
+    unitwind:test("GetReferenceLookPoint uses an NPC head when scene bounds are absent", function()
         local reference = {
             position = { x = 1, y = 2, z = 3 },
             object = { objectType = tes3.objectType.npc },
@@ -85,7 +160,7 @@ function this.Test()
         local reference = {
             position = { x = 10, y = 20, z = 30 },
             object = { objectType = tes3.objectType.npc },
-            mobile = { height = 200 },
+            mobile = { height = 200, isValid = function() return true end },
         }
         unitwind:mock(tes3, "player", { position = { x = 0, y = 0, z = 0 } })
         unitwind:mock(tes3, "mobilePlayer", { height = 100 })

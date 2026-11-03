@@ -71,6 +71,61 @@ function this.Test()
         unitwind:expect(result.destination).toBe(nil)
     end)
 
+    unitwind:test("Only full reference serialization includes copied scene bounds", function()
+        local center = { x = 10, y = 20, z = 30 }
+        local reference = { id = "bounds-ref", position = { x = 1, y = 2, z = 3 },
+            isValid = function() return true end,
+            sceneNode = { worldBoundOrigin = center, worldBoundRadius = 40 } }
+        unitwind:expect(serializerModule.new():Reference(reference).bounds).toBe(nil)
+        unitwind:mock(object, "tes3reference", function(value)
+            return { id = value.id, bounds = object.SceneBounds(value) }
+        end)
+        for _, level in ipairs({ "minimal", "standard", "full" }) do
+            local serializer = serializerModule.new({ detailLevel = level })
+            local result = serializer:tes3reference(reference)
+            if level == "full" then
+                unitwind:expect(result.bounds.kind).toBe("scene_sphere")
+                unitwind:expect(result.bounds.center.z).toBe(30)
+                unitwind:expect(result.bounds.radius).toBe(40)
+                result.bounds.center.z = 999
+                unitwind:expect(center.z).toBe(30)
+            else
+                unitwind:expect(result.bounds).toBe(nil)
+            end
+        end
+        reference.sceneNode.worldBoundRadius = -1
+        unitwind:expect(serializerModule.SceneBounds(reference)).toBe(nil)
+        reference.sceneNode = nil
+        unitwind:expect(serializerModule.SceneBounds(reference)).toBe(nil)
+    end)
+
+    unitwind:test("Actor collision dimensions are detached finite numeric snapshots", function()
+        local position = { x = 10, y = 20, z = 30 }
+        local reference = { mobile = { isValid = function() return true end,
+            position = position, boundSize2D = { x = 40, y = 50 }, height = 128 } }
+        local bounds = object.ActorCollisionBounds(reference)
+        unitwind:expect(bounds.height).toBe(128)
+        unitwind:expect(bounds.bound_size_2d.x).toBe(40)
+        unitwind:expect(bounds.position.z).toBe(30)
+        bounds.position.z = 999
+        unitwind:expect(position.z).toBe(30)
+        reference.mobile.height = 0 / 0
+        unitwind:expect(object.ActorCollisionBounds(reference)).toBe(nil)
+        reference.mobile.height = math.huge
+        unitwind:expect(object.ActorCollisionBounds(reference)).toBe(nil)
+        reference.mobile.height = 128
+        reference.mobile.boundSize2D.x = 0
+        unitwind:expect(object.ActorCollisionBounds(reference)).toBe(nil)
+        reference.mobile.boundSize2D.x = 40
+        reference.mobile.position = nil
+        unitwind:expect(object.ActorCollisionBounds(reference)).toBe(nil)
+        reference.mobile.position = position
+        reference.mobile.isValid = function() return false end
+        unitwind:expect(object.ActorCollisionBounds(reference)).toBe(nil)
+        reference.mobile = nil
+        unitwind:expect(object.ActorCollisionBounds(reference)).toBe(nil)
+    end)
+
     unitwind:test("Standard reference includes lock and destination state", function()
         local cell = {
             id = "Seyda Neen",

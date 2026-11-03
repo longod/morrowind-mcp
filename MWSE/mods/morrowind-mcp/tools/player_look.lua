@@ -29,7 +29,7 @@ function this.new(params)
     instance.logger = require("morrowind-mcp.logger").Get({ moduleName = "player_look" })
     instance.definition = jsonrpc.Tool({
         name = "player-look",
-        description = "Direct the player view at an active reference or to absolute world-space angles. Any active player navigation is cancelled before the view is applied.",
+        description = "Direct the player view at an active reference or to absolute world-space angles. NPC targets prefer the center of their current mobile collision dimensions, avoiding displaced animated scene bounds. Any active player navigation is cancelled before the view is applied.",
         inputSchema = jsonrpc.InputSchema({
             mode = jsonrpc.UntitledSingleSelectEnumSchema(
                 { "target", "angles" },
@@ -39,7 +39,7 @@ function this.new(params)
             ),
             target_id = jsonrpc.StringSchema(
                 "Target ID",
-                "Required for target mode. Matches active-cell reference base IDs; nearest matching reference is used.",
+                "Required for target mode. Matches active-cell reference IDs exactly; nearest matching reference is used.",
                 1,
                 255
             ),

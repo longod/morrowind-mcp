@@ -1,4 +1,6 @@
 local iterator = require("morrowind-mcp.tes3.iterator")
+local summary = require("morrowind-mcp.tes3.object_summary")
+local object = require("morrowind-mcp.tes3.object")
 
 local minimumHeight = 0.000001
 
@@ -113,7 +115,20 @@ end
 ---@return MCP.PathfindingPosition
 ---@return string
 function this.GetReferenceLookPoint(reference)
+    -- Scene bounds can be displaced from moving actors; use the current collision-box center instead.
     if IsNpc(reference) then
+        local mobile = reference.mobile
+        local upright = not reference.isDead and mobile and mobile:isValid() and not mobile.isDead and
+            not mobile.isKnockedDown and not mobile.isKnockedOut
+        local collision = upright and object.ActorCollisionBounds(reference) or nil
+        if collision then
+            return { x = collision.position.x, y = collision.position.y,
+                z = collision.position.z + collision.height / 2 }, "npc_collision_center"
+        end
+        local bounds = summary.SceneBounds(reference)
+        if bounds then
+            return bounds.center, "bounding_box_center"
+        end
         local headPoint = GetNpcHeadNodePoint(reference)
         if headPoint then
             return headPoint, "npc_head"
@@ -125,7 +140,7 @@ function this.GetReferenceLookPoint(reference)
     end
 
     local sceneNode = reference.sceneNode
-    if sceneNode and sceneNode.worldBoundOrigin then
+    if not IsNpc(reference) and sceneNode and sceneNode.worldBoundOrigin then
         return CopyPoint(sceneNode.worldBoundOrigin), "bounding_box_center"
     end
     return CopyPoint(reference.position), "reference_position"

@@ -4,6 +4,7 @@ local jsonrpc = require("morrowind-mcp.server.jsonrpc")
 local summary = require("morrowind-mcp.tes3.object_summary")
 local iter = require("morrowind-mcp.tes3.iterator")
 local cellutil = require("morrowind-mcp.tes3.cell")
+local referenceQuery = require("morrowind-mcp.tes3.reference_query")
 
 
 ---@class MCP.Tools.ReferenceFetch: MCP.ITool
@@ -22,17 +23,20 @@ function this.new(params)
         description =
         "Fetch references near the player by default, or from all active cells when requested. In minimal and standard results, " ..
         "distance is reported from the player as both Morrowind game units and meters; " ..
-        "reference positions remain Morrowind game-space coordinates in game units.",
+        "reference positions remain Morrowind game-space coordinates in game units. " ..
+        "Select interactable for a single references array ordered by 3D distance, without truncation. " ..
+        "It reports supportsActivate, not guaranteed interaction success or visibility.",
         inputSchema = jsonrpc.InputSchema({
             category = jsonrpc.UntitledMultiSelectEnumSchema(
                 jsonrpc.UntitledMultiSelectEnumSchemaItems({
                     "activators",
                     "actors",
                     "statics",
+                    "interactable",
                 }),
                 "Category",
-                "Filter references by category. If not specified, all categories will be returned. activators is can be activated and interacted by the player. actors is characters and NPCs. statics is not moved by self objects such as items.",
-                0, 3,
+                "Omitted or empty preserves all three MWSE lists. activators, actors and statics are storage lists, not interaction guarantees. statics may contain items and containers. interactable scans all lists for supportsActivate=true. With other categories it selects their union and returns only references plus serialization, without duplicates of the same reference.",
+                0, 4,
                 nil
             ),
             id = jsonrpc.StringSchema(
@@ -43,7 +47,7 @@ function this.new(params)
             detail_level = jsonrpc.UntitledSingleSelectEnumSchema(
                 { "minimal", "standard", "full" },
                 "Detail Level",
-                "Serialization detail. The default is minimal for lists and full when filtering by reference ID.",
+                "Serialization detail. The default is minimal for lists and full when filtering by reference ID. Only full includes available scene-sphere bounds (center and radius, not box min/max); missing bounds are omitted and geometry is not recalculated.",
                 nil
             ),
             scope = jsonrpc.UntitledSingleSelectEnumSchema(
@@ -58,10 +62,23 @@ function this.new(params)
                 activators = jsonrpc.JsonArraySchema(),
                 actors = jsonrpc.JsonArraySchema(),
                 statics = jsonrpc.JsonArraySchema(),
+                references = jsonrpc.JsonArraySchema(),
                 serialization = jsonrpc.JsonObjectSchema(),
             }
         ),
         annotations = jsonrpc.ToolAnnotations(nil, true, false)
+    })
+    -- Keep both response contracts explicit rather than relying on optional properties accepting either.
+    local outputSchema = instance.definition.outputSchema --[[@as table]]
+    outputSchema.oneOf = jsonrpc.array({
+        jsonrpc.object({ required = jsonrpc.array({ "activators", "actors", "statics", "serialization" }),
+            ["not"] = jsonrpc.object({ required = jsonrpc.array({ "references" }) }) }),
+        jsonrpc.object({ required = jsonrpc.array({ "references", "serialization" }),
+            ["not"] = jsonrpc.object({ anyOf = jsonrpc.array({
+                jsonrpc.object({ required = jsonrpc.array({ "activators" }) }),
+                jsonrpc.object({ required = jsonrpc.array({ "actors" }) }),
+                jsonrpc.object({ required = jsonrpc.array({ "statics" }) }),
+            }) }) }),
     })
     return instance
 end
@@ -94,6 +111,7 @@ local function IsNotLeveledCreature(ref)
 end
 
 function this:Execute(arguments, context)
+    local started = os.clock()
     local id = arguments["id"]
     local detailLevel = arguments["detail_level"] or (id and summary.level.full or summary.level.minimal)
     local serializer = summary.new({
@@ -121,6 +139,18 @@ function this:Execute(arguments, context)
         cells = cellutil.GetNearbyActiveCells(tes3.getPlayerCell(), tes3.player and tes3.player.position or nil, activeCells)
     end
     self.logger:debug("reference-fetch scope=%s cells=%d", scope, #cells)
+    if category and category.interactable then
+        local entries, scanned = referenceQuery.Select(cells, category, tes3.player.position, id)
+        local references = jsonrpc.array(#entries)
+        for _, entry in ipairs(entries) do
+            local output = serializer:Reference(entry.reference)
+            if output then
+                table.insert(references, output)
+            end
+        end
+        self.logger:debug("reference-fetch query scanned=%d serialized=%d elapsed_ms=%.3f", scanned, #references, (os.clock() - started) * 1000)
+        return jsonrpc.CallToolResult(nil, jsonrpc.object({ references = references, serialization = serializer:GetMetadata() }))
+    end
     local activatorSize = 0
     local actorSize = 0
     local staticSize = 0
@@ -202,6 +232,8 @@ function this:Execute(arguments, context)
         actors = actors,
         statics = statics,
     })
+    self.logger:debug("reference-fetch scanned=%d serialized=%d elapsed_ms=%.3f", activatorSize + actorSize + staticSize,
+        #activators + #actors + #statics, (os.clock() - started) * 1000)
     return jsonrpc.CallToolResult(nil, structuredContent)
 end
 
