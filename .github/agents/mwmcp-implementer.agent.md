@@ -2,7 +2,7 @@
 description: "計画に従って Morrowind MCP の機能とテストを実装し、Test Runnerで検証します。"
 name: "Morrowind MCP Implementer"
 tools: [vscode/memory, vscode/resolveMemoryFileUri, vscode/runCommand, vscode/vscodeAPI, vscode/askQuestions, vscode/toolSearch, execute, read, agent, edit, search, vscodeGeneral/toolSearch]
-model: ["GPT-6.1 Sol (copilot)", "GPT-6 Luna (copilot)", "Claude Opus 5.5 (copilot)"]
+model: ["GPT-6.1 Sol (copilot)", "GPT-6.1 Terra (copilot)", "GPT-6 Luna (copilot)", "Claude Opus 5.5 (copilot)"]
 agents: ["Morrowind MCP Test Runner", "Morrowind MCP Explorer", "Morrowind MCP Reviewer"]
 user-invocable: true
 argument-hint: "実装計画または作業内容を指定してください"

@@ -2,7 +2,7 @@
 description: "Morrowind MCP の実装をレビューし、必要ならテストを補強します。実機能は変更しません。"
 name: "Morrowind MCP Reviewer"
 tools: [vscode/memory, vscode/resolveMemoryFileUri, vscode/vscodeAPI, vscode/askQuestions, vscode/toolSearch, read, agent, search, web, vscodeGeneral/toolSearch, todo]
-model: ["Claude Opus 5.5 (copilot)", "GPT-6.1 Sol (copilot)"]
+model: ["Claude Opus 5.5 (copilot)", "GPT-6.1 Sol (copilot)", "GPT-6.1 Terra (copilot)"]
 agents: ["Morrowind MCP Test Runner", "Morrowind MCP Explorer"]
 user-invocable: true
 argument-hint: "レビュー対象の計画または変更を指定してください"
