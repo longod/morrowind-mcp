@@ -4,7 +4,7 @@ This document defines the normative contract for terrain-grid navigation. Statem
 
 ## Purpose
 
-Terrain-grid navigation provides walking routes through active exterior cells, including cells whose pathgrid is absent or does not cover the requested destination. It complements the existing pathgrid graph; selection and merging policy between the two route sources is not defined yet.
+Terrain-grid navigation provides walking candidates through active exterior cells, including cells whose pathgrid is absent or does not cover the requested destination. It complements the existing pathgrid graph through an explicit experimental opt-in. Automatic selection and merging between the two route sources remain undefined.
 
 Open design decisions and implementation follow-up are tracked in [Terrain Navigation Proposals](terrain-navigation-proposals.md#open-decisions-and-follow-up-work). They are non-normative until an implementation decision moves the resulting contract into this document.
 
@@ -15,6 +15,22 @@ Open design decisions and implementation follow-up are tracked in [Terrain Navig
 - Do not support interiors, swimming, levitation, jumping, bridges, or overlapping floors initially.
 - Use terrain height and normal data without reading terrain texture pixels.
 - Treat pathgrid travel doors and remote-cell planning as separate concerns.
+
+## Experimental Tool Integration
+
+`mw-route-navigate` and `mw-route-fetch` accept `route_source` with values `pathgrid` and `terrain`. The default remains `pathgrid`; existing callers retain their previous behavior. The descriptions identify terrain navigation as experimental.
+
+- `mw-route-navigate action=navigate route_source=terrain` searches one completed active exterior grid. Start and destination must identify the same cell, and their XY coordinates must lie inside that cell's half-open bounds. Interior, cross-cell, and out-of-cell locators are unsupported. There is no pathgrid fallback.
+- `mw-route-fetch mode=routes route_source=terrain` uses the same terrain-only search for an optional destination's `destination_walkable` result. This Boolean means a candidate is currently known, not that object obstacles have been checked. Pending, unavailable, and disconnected grids cannot provide a candidate.
+- Travel-node discovery remains pathgrid-based regardless of `route_source`. Terrain failures do not discover or activate travel nodes.
+- Cancellation ignores the selected source. `mw-route-fetch mode=navigation` reports the latest actual attempt, including its `route_source`, regardless of the query's selector.
+- Start responses, start failures, and retained navigation state identify `route_source`. Terrain startup distinguishes `terrain_pending`, `terrain_unavailable`, `terrain_unsupported`, and `no_path`. Existing navigation IDs, replacement, cancellation, and load/reset behavior are unchanged.
+
+The navigator copies terrain samples into waypoints without pathgrid edge metadata, appends the requested destination when it differs from the last sample, and follows them using the existing `StartRoute` controller. `route_node_count` counts terrain samples, not the appended endpoint. The nearest walkable sample is selected using the existing grid algorithm; proximity does not prove that the attachment from the actual position is physically traversable.
+
+This mode does not perform object-obstacle raycasts, learn blocked edges, or reroute during route search. It calls the manager with the internal option `validateObstacles=false`. Existing learned blocked-edge constraints are still respected if another query previously changed that grid. Disabling route-search validation does not disable terrain height-source fallback rays or the existing navigator's movement-time ray.
+
+The movement loop, menu behavior, Escape cancellation, and input cleanup are reused unchanged. The timer resets after at least 16 horizontal units of movement; five simulated seconds without that progress terminate navigation with `no_progress`. Arrival retains the 48-unit horizontal waypoint criterion. `completed` does not guarantee height, visibility, or interaction range. Terrain waypoints do not enable the pathgrid-edge-specific recovery branch, so walls, rocks, or actors may stop a candidate route. There is no obstacle-driven retry.
 
 ## Runtime Feasibility Gate
 
@@ -76,6 +92,8 @@ Terrain navigation lives under `MWSE/mods/morrowind-mcp/navigation/terrain/`:
 - Water classification uses the cell water level. Initial walking routes do not traverse water unless a later movement policy explicitly allows it.
 - Completed grids contain only data needed for route queries. Builder-only data is released.
 
+The current climb check limits the absolute elevation difference of adjacent samples independently of their slope. At interval 128, the 34-unit limit restricts a cardinal edge to approximately 14.9 degrees even when its sampled normal satisfies the 46-degree limit. This resolution-dependent conservatism is unchanged by the experimental integration; distinguishing continuous slopes from discrete steps remains follow-up work.
+
 ## Resolution
 
 No default sampling interval is normative until the quality comparison is complete. The implementation must compare at least 64, 128, and 256 game-unit intervals on the same active terrain.
@@ -93,6 +111,8 @@ Quality measurements include:
 The reference surface is a finer set of downward ray samples against the active land root. Measurements include points between coarse grid samples, not only grid vertices.
 
 The debug quality comparison builds the player's active cell at 64, 128, and 256 units for each measured height source, using the finest grid as the temporary reference surface. It records build and height-error metrics, then releases every comparison grid. Height sources are compared at the same intervals so a source change can be separated from a resolution change. By default, `tests/terrain_benchmark.ps1` starts the server, continues the saved game from the main menu, runs the measurement, and stops the server. Pass `-UseRunningServer` after moving a running game to the intended outdoor location to preserve its current state; it writes the structured result and logs under `tests/logs/terrain_benchmark/`.
+
+In the default lifecycle, TCP readiness alone does not trigger foreground activation or clicking. The benchmark polls `mw-menu-fetch` until it observes the main menu's actionable `Pete_ContinueButton`, bounded by `ServerReadyTimeoutSeconds` and paced by `PollIntervalSeconds`. Temporary tool-unavailable responses may be retried; invalid JSON, protocol, and transport failures remain errors. Only after menu readiness does the input helper run, followed by Continue. `-NoForeground` skips the helper but not the readiness wait. `-UseRunningServer` bypasses menu discovery, activation, clicking, and Continue entirely, preserving the existing game state. Helper foreground/coverage checks are diagnostic and do not suppress its click; exterior-cell readiness is checked separately after loading.
 
 The timestamped artifact and MWSE severity contract is defined in [Test Run Summaries](test-run-summaries.md).
 
@@ -122,12 +142,12 @@ The manager accepts an optional internal `onChanged("terrain", cellId)` callback
 
 ## Obstacle Validation
 
-Initial static-obstacle support validates candidate route edges with bounded, root-filtered `tes3.rayTest` calls. Because a ray has no radius, multiple rays approximate the player's width and height using `tes3.mobilePlayer.boundSize2D` and `height`.
+The manager's default internal query validates candidate route edges with bounded, root-filtered `tes3.rayTest` calls. The experimental public terrain mode explicitly bypasses this validation as described above. Because a ray has no radius, multiple rays approximate the player's width and height using `tes3.mobilePlayer.boundSize2D` and `height`.
 
-- Landscape, non-interactable static, and pick-object roots are queried separately.
+- Object and pick roots are queried separately; landscape height sampling is a separate operation.
 - Every ray specifies `maxDistance` and the smallest practical root.
 - Actor or moving-object hits do not become persistent blocked edges.
-- Grid edges are validated as single segments; splitting longer segments is deferred until terrain routes are integrated.
+- Grid edges are validated as single segments; subdivided and slope-following obstacle validation remains deferred.
 - A blocked candidate edge causes route recomputation.
 - Same-cell route queries perform at most eight static-obstacle path attempts by default, including the initial attempt.
 
@@ -143,6 +163,8 @@ Terrain-navigation parameters are private implementation details in `navigation/
 - UnitWind covers storage, grid traversal, A*, quality aggregation, builder budgets, cancellation, manager event ownership, height sampling, and the quad diagonal rule.
 - Runtime measurements are logged with cell identity, height source, resolution, samples, elapsed time, maximum step time, and memory delta.
 - A rejected heightfield source is logged as a warning with its reason so a fallback is never silent.
+- UnitWind verifies that terrain-only queries perform one A* search without obstacle validation or learning, and that terrain navigation never falls back to pathgrid while retaining existing stopping and cleanup behavior.
+- The `terrain-navigate` server integration suite uses the fixed `initial0000` exterior fixture to verify the opt-in contract, physical same-cell arrival, retained source/attempt identity, cancellation, and unsupported locators. See [Server Integration Testing](server-integration-testing.md#terrain-navigation).
 
 ## Measured Parameters
 
@@ -172,6 +194,8 @@ These values are the builder's accumulated Step work duration from [result_20260
 
 ## Decision Log
 
+- Establish terrain-only navigation through explicit experimental tool arguments before automatic provider selection or graph fusion. Default pathgrid navigation remains unchanged.
+- Reuse the existing navigator and stopping conditions; defer route-search obstacle validation and obstacle-driven replanning in the experimental mode.
 - Active exterior cells only; no inactive-cell terrain cache.
 - Ordinary Lua flat arrays precede FFI optimization.
 - Time, sample-count, and hybrid generation budgets are runtime options.

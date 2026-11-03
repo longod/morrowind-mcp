@@ -567,11 +567,7 @@ try {
         return
     }
 
-    if (-not $NoForeground) {
-        & (Join-Path $ScriptDir "prepare_morrowind_input.ps1")
-        if ($LASTEXITCODE -ne 0) { throw "Failed to prepare Morrowind input." }
-    }
-    else {
+    if ($NoForeground) {
         Write-Host "[INFO] Skipping foreground activation (-NoForeground)." -ForegroundColor DarkCyan
     }
 
@@ -609,15 +605,30 @@ try {
         (New-ServerTestCase -Name "resources list" -Arguments @("--method", "resources/list") -Validate { param($result) if (@($result.resources | Where-Object { $_.uri -eq "morrowind://memory/index.json" -and $_.mimeType -eq "application/json" }).Count -ne 1) { throw "Memory root resource is missing." } } -Capture { param($result, $context) $context.ResourceUris = @($result.resources | ForEach-Object { $_.uri }) }),
         (New-ServerTestCase -Name "prompts list" -Arguments @("--method", "prompts/list") -Validate { param($result) $names = @($result.prompts | ForEach-Object { $_.name }); foreach ($name in @("mw-loar", "mw-todo", "mw-translate", "mw-walkthrough")) { if ($names -notcontains $name) { throw "Missing prompt: $name" } } } -Capture { param($result, $context) $context.PromptNames = @($result.prompts | ForEach-Object { $_.name }) }),
         (New-ServerTestCase -Name "resource templates list" -Arguments @("--method", "resources/templates/list") -Validate { param($result) $templates = @($result.resourceTemplates); if ($templates.Count -ne 2) { throw "Expected two resource templates, got $($templates.Count)." }; $memory = @($templates | Where-Object { $_.uriTemplate -eq "morrowind://memory/{collection}/{entity_id}/{document}.json" }); $screenshot = @($templates | Where-Object { $_.uriTemplate -eq "morrowind://screenshot/{file}" }); if ($memory.Count -ne 1 -or $memory[0].name -ne "memory-entity" -or $memory[0].title -ne "Memory Entity" -or $memory[0].mimeType -ne "application/json" -or @($memory[0].annotations.audience).Count -ne 1 -or $memory[0].annotations.audience[0] -ne "assistant") { throw "Memory entity template is missing or invalid." }; if ($screenshot.Count -ne 1 -or $screenshot[0].name -ne "screenshot" -or $screenshot[0].title -ne "Screenshot" -or @($screenshot[0].annotations.audience).Count -ne 1 -or $screenshot[0].annotations.audience[0] -ne "assistant") { throw "Screenshot template is missing or invalid." } }),
-        (New-ToolCallTestCase -Name "menu fetch" -ToolName "mw-menu-fetch" -Validate {
+        (New-ServerTestCase -Name "menu fetch" -Arguments (New-ToolCallArguments -ToolName "mw-menu-fetch") -AllowToolError $true -Validate {
             param($result)
+            if ($result.isError -eq $true) { return }
             Assert-ToolSuccess $result
             if ($null -eq $result.structuredContent) { throw "Missing structuredContent." }
             if ($null -eq $result.structuredContent.actions) { throw "Missing flat actions." }
         } -Capture {
             param($result, $context)
+            $context.MainMenuContinuePath = $null
+            if ($result.isError -eq $true -or $null -eq $result.structuredContent.menu) { return }
             $context.MainMenuContinuePath = Find-ActionableMenuPath -Node $result.structuredContent.menu -Name "Pete_ContinueButton" -Action "mouseClick"
-        }),
+            if ([string]::IsNullOrWhiteSpace($context.MainMenuContinuePath)) { return }
+            $message = "[INFO] Main menu readiness confirmed by its actionable Continue button."
+            Write-Host $message -ForegroundColor Cyan
+            Add-Content -LiteralPath $InspectorLogPath -Value $message
+            if (-not $NoForeground) {
+                & (Join-Path $ScriptDir "prepare_morrowind_input.ps1")
+                if ($LASTEXITCODE -ne 0) {
+                    $context.InputPreparationFailed = $true
+                    throw "Failed to prepare Morrowind input after the main menu became ready."
+                }
+            }
+            $context.MainMenuReady = $true
+        } -RetryUntil { param($result, $context) $context.MainMenuReady } -RetryAttempts $MaxTry -RetryIntervalSeconds $IntervalSeconds),
         (New-ToolCallTestCase -Name "menu fetch actions only" -ToolName "mw-menu-fetch" -ToolArguments @{ output_mode = "actions" } -Validate {
             param($result)
             Assert-ToolSuccess $result
@@ -674,7 +685,18 @@ try {
         }),
         (New-ServerTestCase -Name "tools list after continue" -Arguments @("--method", "tools/list") -Validate { param($result) if ($null -eq $result.tools) { throw "Missing tools." } } -Capture { param($result, $context) $context.ToolNames = @($result.tools | ForEach-Object { $_.name }) } -RetryUntil { param($result, $context) $context.ToolNames -contains "mw-player-fetch" } -RetryAttempts $MaxTry -RetryIntervalSeconds $IntervalSeconds),
         (New-ServerTestCase -Name "prompts list after continue" -Arguments @("--method", "prompts/list") -Validate { param($result) if ($null -eq $result.prompts) { throw "Missing prompts." } } -Capture { param($result, $context) $context.PromptNames = @($result.prompts | ForEach-Object { $_.name }) }),
-        (New-ToolCallTestCase -Name "player fetch" -ToolName "mw-player-fetch" -When { param($context) $context.ToolNames -contains "mw-player-fetch" } -Validate { param($result) Assert-ToolSuccess $result; if ($null -eq $result.structuredContent) { throw "Missing structuredContent." }; if ($result.structuredContent.menu_mode -isnot [bool]) { throw "Player fetch menu_mode is missing or not boolean." }; if ($null -eq $result.structuredContent.player.position -or [string]::IsNullOrWhiteSpace($result.structuredContent.player.cell.id)) { throw "Player reference or mobile state is missing." } } -Capture { param($result, $context) $context.PlayerNavigationPosition = $result.structuredContent.player.position; $context.PlayerNavigationCellId = $result.structuredContent.player.cell.id }),
+        (New-ToolCallTestCase -Name "player fetch" -ToolName "mw-player-fetch" -When { param($context) $context.ToolNames -contains "mw-player-fetch" } -Validate { param($result) Assert-ToolSuccess $result; if ($null -eq $result.structuredContent) { throw "Missing structuredContent." }; if ($result.structuredContent.menu_mode -isnot [bool]) { throw "Player fetch menu_mode is missing or not boolean." }; if ($null -eq $result.structuredContent.player.position -or [string]::IsNullOrWhiteSpace($result.structuredContent.player.cell.id)) { throw "Player reference or mobile state is missing." } } -Capture {
+            param($result, $context)
+            if (-not $NoForeground) {
+                & (Join-Path $ScriptDir "prepare_morrowind_input.ps1")
+                if ($LASTEXITCODE -ne 0) {
+                    $context.InputPreparationFailed = $true
+                    throw "Failed to prepare Morrowind input after loading the game. Remaining cases will not run."
+                }
+            }
+            $context.PlayerNavigationPosition = $result.structuredContent.player.position
+            $context.PlayerNavigationCellId = $result.structuredContent.player.cell.id
+        }),
         (New-ToolCallTestCase -Name "container transfer activate" -ToolName "mw-player-action" -ToolArguments @{ action = "activate"; how = "tap" } -When {
             param($context)
             ($InventoryTransferProbe -or $InventoryTransferAllProbe -or $MerchantBarterProbe) -and $context.ToolNames -contains "mw-player-action"
@@ -1216,6 +1238,7 @@ try {
     }
     foreach ($TestCase in $TestCases) {
         $TestResult = $TestResult -bor (Invoke-ServerTestCase -TestCase $TestCase -Context $TestContext)
+        if ($TestContext.InputPreparationFailed -or ($TestCase.Name -eq "menu fetch" -and -not $TestContext.MainMenuReady)) { break }
     }
 
     $ExitCode = $ExitCode -bor $TestResult

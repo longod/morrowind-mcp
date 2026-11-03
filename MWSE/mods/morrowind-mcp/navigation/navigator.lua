@@ -10,6 +10,8 @@ local cancelKeyCode = tes3.scanCode.escape
 local stuckTimeoutSeconds = 5
 local stuckMovementDistance = 16
 
+---@alias MCP.RouteSource "pathgrid"|"terrain"
+
 ---@class MCP.NavigatorWaypoint
 ---@field position MCP.PathfindingPosition
 ---@field edge MCP.PathfindingEdge?
@@ -22,15 +24,19 @@ local stuckMovementDistance = 16
 ---@field routeNodeCount integer
 ---@field waypointCount integer
 ---@field navigationId string?
+---@field routeSource MCP.RouteSource
 
 ---@class MCP.NavigatorStartFailure
 ---@field navigationId string?
----@field reason "requires_travel_activation"|"no_path"
+---@field reason "requires_travel_activation"|MCP.TerrainPathFailureReason
 ---@field travelNodes MCP.PathfindingTravelNode[]
+---@field routeSource MCP.RouteSource?
 
 ---@class MCP.Navigator
 ---@field logger mwseLogger
 ---@field pathfinding MCP.Pathfinding
+---@field terrainGridManager MCP.TerrainGridManager?
+---@field routeSource MCP.RouteSource
 ---@field controller MCP.PlayerController
 ---@field waypoints MCP.NavigatorWaypoint[]
 ---@field waypointIndex integer
@@ -79,12 +85,14 @@ local function ProjectOntoSegment(point, first, second)
 end
 
 --- Create a navigator that uses a shared pathfinding graph but owns its controller and event handlers.
----@param params { pathfinding: MCP.Pathfinding, onFinished: fun(result: MCP.NavigatorResult)? }
+---@param params { pathfinding: MCP.Pathfinding, terrainGridManager: MCP.TerrainGridManager?, onFinished: fun(result: MCP.NavigatorResult)? }
 ---@return MCP.Navigator
 function this.new(params)
     local instance = {
         logger = require("morrowind-mcp.logger").Get({ moduleName = "navigator" }),
         pathfinding = params.pathfinding,
+        terrainGridManager = params.terrainGridManager,
+        routeSource = "pathgrid",
         controller = playerController.new(),
         waypoints = {},
         waypointIndex = 1,
@@ -147,6 +155,7 @@ function this:GetState(inMenu)
     return {
         status = self.isActive and (inMenu and "paused_menu" or "moving") or "idle",
         active = self.isActive,
+        route_source = self.routeSource,
         waypoint_index = count > 0 and math.min(self.waypointIndex, count) or nil,
         waypoint_count = count > 0 and count or nil,
         destination_position = destination and CopyPosition(destination.position) or nil,
@@ -170,20 +179,45 @@ function this:IsCancelKey(keyCode)
     return keyCode == cancelKeyCode
 end
 
---- Build independent walk-only waypoints from the current graph path.
+--- Build independent walking waypoints from the explicitly selected route source.
 ---@param destination MCP.PathfindingLocator
+---@param routeSource MCP.RouteSource?
 ---@return boolean
 ---@return string?
 ---@return MCP.NavigatorStartResult?
 ---@return MCP.NavigatorStartFailure?
-function this:Start(destination)
+function this:Start(destination, routeSource)
     self:Cancel("replaced by a new navigation request")
+    self.terminalState = nil
+    self.routeSource = routeSource or "pathgrid"
     local player = tes3.player
     if not player or not player.cell then
         return false, "Player or current cell is unavailable."
     end
 
     local start = { cell = player.cell, position = player.position }
+    if self.routeSource == "terrain" then
+        local _, path, reason
+        if self.terrainGridManager then
+            _, path, reason = self.terrainGridManager:FindPath(start, destination, { validateObstacles = false })
+        end
+        if not path or table.size(path.positions) == 0 then
+            reason = reason or "terrain_unavailable"
+            return false, string.format("Experimental terrain navigation could not start: %s.", reason), nil,
+                { reason = reason, travelNodes = {}, routeSource = "terrain" }
+        end
+        local count = table.size(path.positions)
+        local waypoints = table.new(count + 1, 0)
+        for index, position in ipairs(path.positions) do
+            waypoints[index] = { position = CopyPosition(position) }
+        end
+        local last = path.positions[count]
+        local target = destination.position
+        if target and (last.x ~= target.x or last.y ~= target.y or last.z ~= target.z) then
+            table.insert(waypoints, { position = CopyPosition(target) })
+        end
+        return self:StartRoute(waypoints, count)
+    end
     local path = self.pathfinding:FindPath(start, destination, { walkOnly = true })
     if not path then
         local fullPath = self.pathfinding:FindPath(start, destination)
@@ -270,6 +304,7 @@ function this:StartRoute(waypoints, routeNodeCount)
     return true, nil, {
         routeNodeCount = routeNodeCount or table.size(copiedWaypoints),
         waypointCount = table.size(copiedWaypoints),
+        routeSource = self.routeSource,
     }
 end
 

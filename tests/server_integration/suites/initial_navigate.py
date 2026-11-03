@@ -68,6 +68,8 @@ def NavigateToNode(endpoint: str, timeout: int, invoke, log, node: dict[str, Any
     content = result["result"].get("structuredContent", {})
     if not isinstance(content.get("route_node_count"), (int, float)) or not isinstance(content.get("waypoint_count"), (int, float)):
         raise RuntimeError(f"mw-route-navigate did not report route startup counts: {result}")
+    if content.get("route_source") != "pathgrid":
+        raise RuntimeError(f"Navigation without an explicit route_source did not default to pathgrid: {result}")
     return result
 
 
@@ -185,14 +187,14 @@ def VerifyNavigationLifecycle(endpoint: str, timeout: int, invoke, evaluate, log
         player = CallTool(endpoint, timeout, invoke, log, "mw-player-fetch", {"detail_level": "minimal"})["result"]["structuredContent"]
         paused = State()
         pause_observed = player["menu_mode"] and paused["active"] and paused["status"] == "paused_menu"
-        if not pause_observed or paused["navigation_id"] != first:
+        if not pause_observed or paused["navigation_id"] != first or paused.get("route_source") != "pathgrid":
             raise RuntimeError(f"paused_menu was not observed for this route; pause verification is unmet: {paused}")
     finally:
         if menu_open:
             CallTool(endpoint, timeout, invoke, log, "mw-player-action", {"action": "menuMode", "how": "tap"})
         CallTool(endpoint, timeout, invoke, log, "mw-route-navigate", {"action": "cancel_navigation"}, allow_error=True)
     terminal = State()
-    if terminal["active"] or terminal["status"] not in {"completed", "cancelled", "failed"} or terminal["navigation_id"] != first:
+    if terminal["active"] or terminal["status"] not in {"completed", "cancelled", "failed"} or terminal["navigation_id"] != first or terminal.get("route_source") != "pathgrid":
         raise RuntimeError(f"Terminal navigation state was not retained: {terminal}")
     second = NavigateToNode(endpoint, timeout, invoke, log, node)["result"]["structuredContent"]["navigation_id"]
     if second == first or State()["navigation_id"] != second:
@@ -207,9 +209,9 @@ def VerifyNavigationLifecycle(endpoint: str, timeout: int, invoke, evaluate, log
         "cell_id": destination["cell_id"], "position_x": marker["x"], "position_y": marker["y"], "position_z": marker["z"]}, allow_error=True)
     failed_state = State()
     failed_result = failure["result"].get("structuredContent", {})
-    if failure["result"].get("isError") is not True or not failed_result.get("navigation_id") or failed_result.get("movement_started") is not False:
+    if failure["result"].get("isError") is not True or not failed_result.get("navigation_id") or failed_result.get("movement_started") is not False or failed_result.get("route_source") != "pathgrid":
         raise RuntimeError(f"Cross-door navigation did not return an identified start failure: {failure}")
-    if failed_state["status"] != "failed" or failed_state["navigation_id"] != failed_result["navigation_id"] or failed_state["reason"] != failed_result["reason"]:
+    if failed_state["status"] != "failed" or failed_state["navigation_id"] != failed_result["navigation_id"] or failed_state["reason"] != failed_result["reason"] or failed_state.get("route_source") != "pathgrid":
         raise RuntimeError(f"Start failure was not retained under the same attempt: {failed_state}")
     return {"initial": initial, "menu_state": paused, "paused_menu_observed": pause_observed,
             "load_reset_observed": False, "load_reset_note": "Only fresh-load idle was exercised; reload during an active route remains unverified.",

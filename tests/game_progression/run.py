@@ -87,6 +87,28 @@ def RecordWaitResponse(entry: dict[str, Any], endpoint: str, wait_until: dict[st
         raise
 
 
+def WaitForMainMenu(endpoint: str, timeout_seconds: int = 60) -> dict[str, Any]:
+    """Observe an actionable NEW GAME control before requesting activation or capture."""
+    deadline = time.monotonic() + timeout_seconds
+    latest = None
+    operation = {"method": "tools/call", "tool_name": "mw-menu-fetch", "arguments": {"output_mode": "actions"}}
+    while time.monotonic() < deadline:
+        latest = InvokeInspector(endpoint, operation, 10)
+        result = latest.result
+        content = result.get("structuredContent") or {}
+        if result.get("isError") is not True and any(
+            action.get("menu_name") == "MenuOptions"
+            and action.get("name") == "MenuOptions_New_container"
+            and "mouseClick" in action.get("actions", [])
+            for action in content.get("actions", [])
+        ):
+            print("[INFO] Main menu readiness confirmed by its actionable NEW GAME control.")
+            return latest.document
+        time.sleep(1)
+    raise WaitUntilTimeout("Timed out waiting for the main menu's actionable NEW GAME control.",
+                           latest.document if latest else None)
+
+
 def RecordDiagnosticProbes(run: dict[str, Any], endpoint: str, operation: dict[str, Any] | None, timeout_seconds: int) -> None:
     """Capture bounded, related read-only state after a terminal replay outcome."""
     probes = SuggestDiagnosticProbes(operation)
@@ -183,6 +205,11 @@ def Main() -> int:
         StartServer(repo_root)
         connection = configuration["Connection"]
         WaitForServer(connection["host"], int(connection["port"]), 60)
+        try:
+            run["main_menu_ready"] = WaitForMainMenu(connection["url"])
+        except WaitUntilTimeout as error:
+            run["main_menu_wait_response"] = error.document
+            raise
         if arguments.no_foreground:
             print("[INFO] Skipping Morrowind input preparation (--no-foreground).")
         else:

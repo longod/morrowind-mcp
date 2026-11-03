@@ -258,13 +258,14 @@ function this:ReleaseNavigationVisualizer()
     end
 end
 
---- Replace any active route and begin navigation through the shared pathfinding graph.
+--- Replace any active route and begin navigation using the explicitly selected source.
 ---@param destination MCP.PathfindingLocator
+---@param routeSource MCP.RouteSource?
 ---@return boolean
 ---@return string?
 ---@return MCP.NavigatorStartResult?
 ---@return MCP.NavigatorStartFailure?
-function this:StartPlayerNavigation(destination)
+function this:StartPlayerNavigation(destination, routeSource)
     if self.activeNavigator then
         self.activeNavigator:Release()
     end
@@ -277,6 +278,7 @@ function this:StartPlayerNavigation(destination)
     local instance = nil ---@type MCP.Navigator?
     instance = navigator.new({
         pathfinding = self.pathfinding,
+        terrainGridManager = self.terrainGridManager,
         onFinished = function(result)
             -- Ignore an older navigator that finished after a replacement already became active.
             if self.activeNavigator == instance then
@@ -289,7 +291,7 @@ function this:StartPlayerNavigation(destination)
         end,
     })
     self.activeNavigator = instance
-    local ok, message, navigation, failure = instance:Start(destination)
+    local ok, message, navigation, failure = instance:Start(destination, routeSource)
     if not ok then
         -- Start can synchronously invoke onFinished; Release must not create a second terminal notification.
         instance:Release()
@@ -305,6 +307,7 @@ function this:StartPlayerNavigation(destination)
         failure = failure or {}
         failure.navigationId = self.navigationId
         failure.reason = self.navigationState.reason
+        failure.routeSource = instance.routeSource
         return false, message, nil, failure
     end
     navigation.navigationId = self.navigationId
@@ -1196,8 +1199,8 @@ function this:OnToolsCall(params, request)
         NotifyProgress = function(progress, total, message)
             return self:NotifyProgress(sessionId, progressToken, progress, total, message)
         end,
-        NavigatePlayer = function(destination)
-            return self:StartPlayerNavigation(destination)
+        NavigatePlayer = function(destination, routeSource)
+            return self:StartPlayerNavigation(destination, routeSource)
         end,
         CancelPlayerNavigation = function()
             return self:CancelPlayerNavigation()
@@ -1208,7 +1211,11 @@ function this:OnToolsCall(params, request)
         GetPlayerNavigationState = function()
             return self:GetPlayerNavigationState()
         end,
-        IsDestinationWalkable = function(start, destination)
+        IsDestinationWalkable = function(start, destination, routeSource)
+            if routeSource == "terrain" then
+                local _, path = self.terrainGridManager:FindPath(start, destination, { validateObstacles = false })
+                return path ~= nil
+            end
             return self.pathfinding:FindPath(start, destination, { walkOnly = true }) ~= nil
         end,
         FindReachableTravelNodes = function(start, destination)

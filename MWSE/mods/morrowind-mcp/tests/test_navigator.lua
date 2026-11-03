@@ -42,7 +42,7 @@ function this.Test()
 
     unitwind:start("morrowind-mcp.navigation.navigator")
 
-    unitwind:test("Start snapshots walk waypoints and Release unregisters callbacks", function()
+    unitwind:test("Start defaults to pathgrid with a terrain manager and retains its source after cancellation", function()
         local registered = {}
         local unregistered = {}
         unitwind:mock(tes3, "player", { position = { x = 0, y = 0, z = 0 }, cell = { id = "Test", isInterior = true } })
@@ -52,8 +52,12 @@ function this.Test()
         unitwind:mock(event, "register", function(eventId, callback) registered[eventId] = callback end)
         unitwind:mock(event, "unregister", function(eventId, callback) unregistered[eventId] = callback end)
 
-        local instance = navigator.new({ pathfinding = Graph({ walk = 1 }) })
+        local terrainManager = require("morrowind-mcp.navigation.terrain.manager").new()
+        unitwind:mock(terrainManager, "FindPath", function() error("Default pathgrid navigation must not query terrain") end)
+        local instance = navigator.new({ pathfinding = Graph({ walk = 1 }), terrainGridManager = terrainManager })
         local ok, _, navigation = instance:Start({ cell = tes3.player.cell, position = { x = 200, y = 0, z = 0 } })
+        unitwind:expect(instance:GetState().route_source).toBe("pathgrid")
+        instance:Cancel("test cancellation")
         instance:Release()
         navigation = navigation or {}
 
@@ -61,6 +65,9 @@ function this.Test()
         unitwind:expect(table.size(instance.waypoints)).toBe(3)
         unitwind:expect(navigation.routeNodeCount).toBe(2)
         unitwind:expect(navigation.waypointCount).toBe(3)
+        unitwind:expect(navigation.routeSource).toBe("pathgrid")
+        unitwind:expect(instance:GetState().status).toBe("cancelled")
+        unitwind:expect(instance:GetState().route_source).toBe("pathgrid")
         unitwind:expect(registered[tes3.event.simulate] ~= nil).toBe(true)
         unitwind:expect(unregistered[tes3.event.simulate] ~= nil).toBe(true)
     end)
@@ -253,6 +260,91 @@ function this.Test()
         registered[tes3.event.simulate]({ delta = 0.01 })
         registered[tes3.event.simulate]({ delta = 4.99 })
         unitwind:expect(instance.isActive).toBe(true)
+    end)
+
+    local function TerrainNavigator()
+        local player = { position = { x = 0, y = 0, z = 0 }, cell = { id = "Terrain", isInterior = false, gridX = 0, gridY = 0 } }
+        local stats = { starts = 0, releases = 0, unregisters = 0, searches = 0 }
+        unitwind:mock(tes3, "player", player)
+        unitwind:mock(tes3, "rayTest", function() return nil end)
+        unitwind:mock(event, "register", function() end)
+        unitwind:mock(event, "unregister", function() stats.unregisters = stats.unregisters + 1 end)
+        local graph = Graph({ walk = 1 })
+        unitwind:mock(graph, "FindPath", function() error("Terrain must not fall back to pathgrid") end)
+        unitwind:mock(graph, "FindReachableTravelNodes", function() error("Terrain must not discover pathgrid travel nodes") end)
+        local manager = require("morrowind-mcp.navigation.terrain.manager").new()
+        local path = { indices = { 1, 2 }, positions = { { x = 0, y = 0, z = 0 }, { x = 128, y = 0, z = 0 } }, cost = 128 }
+        unitwind:mock(manager, "FindPath", function(_, _, _, options)
+            stats.searches = stats.searches + 1
+            unitwind:expect(options.validateObstacles).toBe(false)
+            if stats.failure then return "unavailable", nil, stats.failure end
+            return "ready", path
+        end)
+        local instance = navigator.new({ pathfinding = graph, terrainGridManager = manager })
+        unitwind:mock(instance.controller, "StartForward", function() stats.starts = stats.starts + 1; return true end)
+        unitwind:mock(instance.controller, "Release", function() stats.releases = stats.releases + 1 end)
+        unitwind:mock(instance.controller, "LookAtHorizontal", function() end)
+        return instance, player, path, stats
+    end
+
+    unitwind:test("Explicit terrain navigation copies edge-free samples and the requested endpoint", function()
+        local instance, player, path, stats = TerrainNavigator()
+        local destination = { cell = player.cell, position = { x = 200, y = 0, z = 5 } }
+        local ok, _, result = instance:Start(destination, "terrain")
+        unitwind:expect(ok).toBe(true)
+        ---@cast result MCP.NavigatorStartResult
+        unitwind:expect(result.routeNodeCount).toBe(2)
+        unitwind:expect(result.waypointCount).toBe(3)
+        unitwind:expect(result.routeSource).toBe("terrain")
+        unitwind:expect(instance:GetState().route_source).toBe("terrain")
+        path.positions[1].x = 999
+        destination.position.x = 999
+        unitwind:expect(instance.waypoints[1].position.x).toBe(0)
+        unitwind:expect(instance.waypoints[2].edge == nil).toBe(true)
+        unitwind:expect(instance.waypoints[3].position.x).toBe(200)
+        instance:Cancel("test cancellation")
+        unitwind:expect(instance:GetState().status).toBe("cancelled")
+        unitwind:expect(instance:GetState().route_source).toBe("terrain")
+        unitwind:expect(stats.starts).toBe(1)
+        unitwind:expect(stats.releases).toBe(1)
+        unitwind:expect(stats.unregisters).toBe(2)
+    end)
+
+    unitwind:test("Terrain startup failures preserve their reason without fallback or movement", function()
+        local instance, player, _, stats = TerrainNavigator()
+        for _, reason in ipairs({ "terrain_pending", "terrain_unavailable", "terrain_unsupported", "no_path" }) do
+            stats.failure = reason
+            local ok, _, _, failure = instance:Start({ cell = player.cell, position = { x = 200, y = 0, z = 0 } }, "terrain")
+            unitwind:expect(ok).toBe(false)
+            ---@cast failure MCP.NavigatorStartFailure
+            unitwind:expect(failure.reason).toBe(reason)
+            unitwind:expect(failure.routeSource).toBe("terrain")
+            unitwind:expect(table.size(failure.travelNodes)).toBe(0)
+        end
+        unitwind:expect(stats.searches).toBe(4)
+        unitwind:expect(stats.starts + stats.releases).toBe(0)
+    end)
+
+    unitwind:test("Terrain uses existing no-progress stopping and horizontal completion cleanup", function()
+        local instance, player, _, stats = TerrainNavigator()
+        local destination = { cell = player.cell, position = { x = 200, y = 0, z = 0 } }
+        unitwind:expect(instance:Start(destination, "terrain")).toBe(true)
+        instance:OnSimulate({ delta = 4.99, claim = false, menuMode = false, timestamp = 0 })
+        unitwind:expect(instance.isActive).toBe(true)
+        instance:OnSimulate({ delta = 0.01, claim = false, menuMode = false, timestamp = 0 })
+        unitwind:expect(instance:GetState().reason).toBe("no_progress")
+        unitwind:expect(instance:GetState().route_source).toBe("terrain")
+        unitwind:expect(stats.releases).toBe(1)
+        unitwind:expect(instance:Start(destination, "terrain")).toBe(true)
+        instance:OnSimulate({ delta = 0, claim = false, menuMode = false, timestamp = 0 })
+        player.position.x = 128
+        instance:OnSimulate({ delta = 0, claim = false, menuMode = false, timestamp = 0 })
+        player.position.x = 200
+        instance:OnSimulate({ delta = 0, claim = false, menuMode = false, timestamp = 0 })
+        unitwind:expect(instance:GetState().status).toBe("completed")
+        unitwind:expect(instance:GetState().route_source).toBe("terrain")
+        unitwind:expect(stats.releases).toBe(2)
+        unitwind:expect(stats.unregisters).toBe(4)
     end)
 
     local testsPassed = unitwind.testsPassed

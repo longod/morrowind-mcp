@@ -48,7 +48,8 @@ function Test-MorrowindRunning {
 function Invoke-MCPInspector {
     param(
         [Parameter(Mandatory = $true)]
-        [string[]]$Arguments
+        [string[]]$Arguments,
+        [switch]$AllowToolError
     )
 
     $commandArguments = @(
@@ -82,10 +83,14 @@ function Invoke-MCPInspector {
             $(if ($stdout) { $stdout } else { "<empty>" })
             ""
         )
-        if ($exitCode -ne 0) {
+        if ($exitCode -ne 0 -and -not $AllowToolError) {
             throw "Inspector exited with code ${exitCode}: $stderr"
         }
-        return $stdout | ConvertFrom-Json -ErrorAction Stop
+        $response = $stdout | ConvertFrom-Json -ErrorAction Stop
+        if ($exitCode -ne 0 -and $response.result.isError -ne $true) {
+            throw "Inspector exited with code ${exitCode}: $stderr"
+        }
+        return $response
     }
     finally {
         Remove-Item -LiteralPath $stdoutFile -ErrorAction SilentlyContinue
@@ -184,10 +189,26 @@ function Invoke-MainMenuContinue {
     if (@($tools.result.tools | Where-Object { $_.name -eq "mw-menu-action" }).Count -ne 1) {
         throw "mw-menu-action is not published while the main menu is active."
     }
-    $menu = Invoke-ToolAction -ToolName "mw-menu-fetch" -Arguments @{}
-    $path = Find-ActionableMenuPath -Node $menu.structuredContent.menu -Name "Pete_ContinueButton" -Action "mouseClick"
+    $deadline = (Get-Date).AddSeconds($ServerReadyTimeoutSeconds)
+    $path = $null
+    do {
+        $response = Invoke-MCPInspector -Arguments @("--method", "tools/call", "--tool-name", "mw-menu-fetch") -AllowToolError
+        if ($response.error) { throw "Main-menu query failed: $($response.error.message)" }
+        if ($response.result -and $response.result.isError -ne $true -and $response.result.structuredContent.menu) {
+            $path = Find-ActionableMenuPath -Node $response.result.structuredContent.menu -Name "Pete_ContinueButton" -Action "mouseClick"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($path)) { break }
+        Start-Sleep -Seconds $PollIntervalSeconds
+    } while ((Get-Date) -lt $deadline)
     if ([string]::IsNullOrWhiteSpace($path)) {
-        throw "Pete_ContinueButton was not found as an actionable main-menu element."
+        throw "Timed out waiting for the main menu's actionable Pete_ContinueButton."
+    }
+    $message = "[INFO] Main menu readiness confirmed by its actionable Continue button."
+    Write-Host $message -ForegroundColor Cyan
+    Add-Content -LiteralPath $InspectorLogPath -Value $message
+    if (-not $NoForeground) {
+        & (Join-Path $ScriptDir "prepare_morrowind_input.ps1")
+        if ($LASTEXITCODE -ne 0) { throw "Failed to prepare Morrowind input after the main menu became ready." }
     }
     Invoke-ToolAction -ToolName "mw-menu-action" -Arguments @{ menu_path = $path; action = "mouseClick" } | Out-Null
     Write-Host "[INFO] Requested Continue from the Morrowind main menu." -ForegroundColor Green
@@ -232,10 +253,6 @@ try {
             throw "Server did not become reachable at $($Config.Connection.url)."
         }
         $StartedServer = $true
-        if (-not $NoForeground) {
-            & (Join-Path $ScriptDir "prepare_morrowind_input.ps1")
-            if ($LASTEXITCODE -ne 0) { throw "Failed to prepare Morrowind input." }
-        }
         Invoke-MainMenuContinue
     }
 

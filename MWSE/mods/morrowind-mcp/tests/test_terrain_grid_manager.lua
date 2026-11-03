@@ -204,6 +204,83 @@ function this.Test()
         unitwind:expect(attempts).toBe(2)
     end)
 
+    unitwind:test("Terrain-only FindPath performs one search without obstacle validation or learning", function()
+        local cell = Cell("candidate", 0, 0)
+        local searches, validations, blocks, changes = 0, 0, 0, 0
+        local candidate = {
+            indices = { 1, 2 },
+            positions = { { x = 0, y = 0, z = 0 }, { x = 128, y = 0, z = 0 } },
+            cost = 128,
+        }
+        local manager = managerModule.new({
+            segmentValidator = function()
+                validations = validations + 1
+                return { clear = false }
+            end,
+            onChanged = function() changes = changes + 1 end,
+        })
+        local grid = {
+            FindPath = function()
+                searches = searches + 1
+                return candidate
+            end,
+            SetEdgeBlocked = function() blocks = blocks + 1; return true end,
+        }
+        ---@cast grid MCP.TerrainGrid
+        manager.grids["exterior:candidate:0,0"] = grid
+        local state, path, reason = manager:FindPath(
+            { cell = cell, position = candidate.positions[1] },
+            { cell = cell, position = candidate.positions[2] }, { validateObstacles = false })
+        unitwind:expect(state).toBe("ready")
+        unitwind:expect(path).toBe(candidate)
+        unitwind:expect(reason == nil).toBe(true)
+        unitwind:expect(searches).toBe(1)
+        unitwind:expect(validations + blocks + changes).toBe(0)
+    end)
+
+    unitwind:test("Terrain-only queries distinguish readiness, no path, and unsupported locators", function()
+        local cell = Cell("candidate-state", -1, 0)
+        local manager = managerModule.new()
+        local start = { cell = cell, position = { x = -128, y = 128, z = 0 } }
+        local destination = { cell = cell, position = { x = -256, y = 128, z = 0 } }
+        local options = { validateObstacles = false }
+        local state, _, reason = manager:FindPath(start, destination, options)
+        unitwind:expect(state).toBe("unavailable")
+        unitwind:expect(reason).toBe("terrain_unavailable")
+        local pendingJob = {}
+        ---@cast pendingJob MCP.TerrainGridJob
+        manager.jobs["exterior:candidate-state:-1,0"] = pendingJob
+        state, _, reason = manager:FindPath(start, destination, options)
+        unitwind:expect(state).toBe("pending")
+        unitwind:expect(reason).toBe("terrain_pending")
+        manager.jobs["exterior:candidate-state:-1,0"] = nil
+        local searches = 0
+        local grid = {
+            FindPath = function()
+                searches = searches + 1
+                return nil
+            end,
+        }
+        ---@cast grid MCP.TerrainGrid
+        manager.grids["exterior:candidate-state:-1,0"] = grid
+        state, _, reason = manager:FindPath(start, destination, options)
+        unitwind:expect(reason).toBe("no_path")
+        unitwind:expect(searches).toBe(1)
+        for _, position in ipairs({ { x = 0, y = 128, z = 0 }, { x = -8193, y = 128, z = 0 },
+            { x = -128, y = -1, z = 0 }, { x = -128, y = 8192, z = 0 } }) do
+            state, _, reason = manager:FindPath(start, { cell = cell, position = position }, options)
+            unitwind:expect(reason).toBe("terrain_unsupported")
+        end
+        state, _, reason = manager:FindPath(start,
+            { cell = Cell("neighbor", 0, 0), position = { x = 128, y = 128, z = 0 } }, options)
+        unitwind:expect(reason).toBe("terrain_unsupported")
+        local interior = { id = "Interior", isInterior = true }
+        state, _, reason = manager:FindPath({ cell = interior, position = start.position },
+            { cell = interior, position = destination.position }, options)
+        unitwind:expect(reason).toBe("terrain_unsupported")
+        unitwind:expect(searches).toBe(1)
+    end)
+
     ---@param warnings string[] Receives every formatted warning raised while a test runs.
     local function CapturingLogger(warnings)
         return {

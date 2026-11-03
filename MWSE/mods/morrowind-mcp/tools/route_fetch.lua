@@ -48,17 +48,23 @@ function this.new(params)
         "Travel nodes include reference_id, kind, source_cell_id, position, destinations with cell_id and marker_position, target_relation, walk_distance, and route_node_count. " ..
         "Travel transitions currently come from doors leading to another cell. " ..
         "mode=navigation reads the latest server-wide navigation state, including terminal results, even in menu mode. " ..
-        "completed retains the existing horizontal waypoint arrival criterion; it does not guarantee interaction range, height, or visibility. This tool does not move the player.",
+        "completed retains the existing horizontal waypoint arrival criterion; it does not guarantee interaction range, height, or visibility. " ..
+        "route_source defaults to pathgrid and selects only the optional destination query. Experimental terrain queries support one active exterior cell, " ..
+        "return terrain-only candidates without object-obstacle checks, and never fall back to pathgrid. " ..
+        "Travel nodes remain pathgrid-based. mode=navigation reports the actual attempt regardless of route_source. This tool does not move the player.",
         inputSchema = jsonrpc.InputSchema({
             mode = jsonrpc.UntitledSingleSelectEnumSchema({ "routes", "navigation" }, "Mode", "Read reachable routes or the latest navigation state. Destination arguments apply only to routes.", "routes"),
             position_x = jsonrpc.NumberSchema("Destination X", "Optional destination X coordinate in world space, in Morrowind game units."),
             position_y = jsonrpc.NumberSchema("Destination Y", "Optional destination Y coordinate in world space, in Morrowind game units."),
             position_z = jsonrpc.NumberSchema("Destination Z", "Optional destination Z coordinate in world space, in Morrowind game units."),
             cell_id = jsonrpc.StringSchema("Destination Cell", "Optional cell containing the destination.", nil, 64),
+            route_source = jsonrpc.UntitledSingleSelectEnumSchema({ "pathgrid", "terrain" }, "Route Source",
+                "Optional destination's route source. terrain is experimental, same-active-exterior-cell-only and does not check object obstacles. Ignored in navigation mode.", "pathgrid"),
         }),
         outputSchema = jsonrpc.OutputSchema({
             navigation = jsonrpc.JsonObjectSchema(),
-            destination_walkable = jsonrpc.BooleanSchema("Destination Walkable", "Whether the optional destination has a known walk-only route."),
+            destination_walkable = jsonrpc.BooleanSchema("Destination Walkable", "Whether a walking candidate is currently known from the selected source; terrain does not guarantee object-obstacle clearance."),
+            route_source = jsonrpc.StringSchema("Route Source", "Selected source for the optional destination query; travel nodes remain pathgrid-based."),
             travel_nodes = jsonrpc.JsonArraySchema(),
         }),
         annotations = jsonrpc.ToolAnnotations(nil, true, false),
@@ -151,11 +157,12 @@ function this:Execute(arguments, context)
     end
     local destinationWalkable = nil
     if destination then
-        destinationWalkable = context.IsDestinationWalkable(start, destination)
+        destinationWalkable = context.IsDestinationWalkable(start, destination, arguments["route_source"])
     end
     local nodes = context.FindReachableTravelNodes(start, destination)
     return jsonrpc.CallToolResult(nil, jsonrpc.object({
         destination_walkable = destinationWalkable,
+        route_source = destination and (arguments["route_source"] or "pathgrid") or nil,
         travel_nodes = SerializeTravelNodes(nodes),
     }), false)
 end

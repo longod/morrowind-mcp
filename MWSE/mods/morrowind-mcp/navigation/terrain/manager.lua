@@ -63,6 +63,9 @@ local this = {}
 
 ---@class MCP.TerrainFindPathOptions
 ---@field maxReroutes integer? Maximum static-obstacle edges learned before giving up.
+---@field validateObstacles boolean? False returns a terrain-only candidate without obstacle rays or learning.
+
+---@alias MCP.TerrainPathFailureReason "terrain_pending"|"terrain_unavailable"|"terrain_unsupported"|"no_path"
 
 ---@class MCP.TerrainGridManagerParams
 ---@field parameters MCP.TerrainParameters? Internal terrain tuning override.
@@ -92,7 +95,7 @@ local this = {}
 ---@field QueueActiveCells fun(self: MCP.TerrainGridManager)
 ---@field Step fun(self: MCP.TerrainGridManager)
 ---@field GetCellState fun(self: MCP.TerrainGridManager, cell: tes3cell?): string, MCP.TerrainGrid?
----@field FindPath fun(self: MCP.TerrainGridManager, start: MCP.PathfindingLocator, destination: MCP.PathfindingLocator, options: MCP.TerrainFindPathOptions?): MCP.TerrainGridAvailability, MCP.TerrainGridPath?
+---@field FindPath fun(self: MCP.TerrainGridManager, start: MCP.PathfindingLocator, destination: MCP.PathfindingLocator, options: MCP.TerrainFindPathOptions?): MCP.TerrainGridAvailability, MCP.TerrainGridPath?, MCP.TerrainPathFailureReason?
 ---@field RegisterEventHandlers fun(self: MCP.TerrainGridManager)
 ---@field Release fun(self: MCP.TerrainGridManager)
 ---@field GetStatus fun(self: MCP.TerrainGridManager): MCP.TerrainGridManagerStatus
@@ -449,22 +452,40 @@ end
 
 --- Find and validate a route within one completed terrain grid.
 --- Static hits block the discovered edge and restart A*; actors and moving objects remain transient.
+--- Explicitly disabling validation returns a same-cell terrain candidate without obstacle learning.
 ---@param start MCP.PathfindingLocator
 ---@param destination MCP.PathfindingLocator
 ---@param options MCP.TerrainFindPathOptions?
 ---@return MCP.TerrainGridAvailability state
 ---@return MCP.TerrainGridPath? path
+---@return MCP.TerrainPathFailureReason? reason
 function this:FindPath(start, destination, options)
     local startCellId = cellutil.GetIdentityKey(start.cell)
     local destinationCellId = cellutil.GetIdentityKey(destination.cell)
-    if not startCellId or startCellId ~= destinationCellId or not start.position or not destination.position then
-        return "unavailable", nil
+    if not startCellId or startCellId ~= destinationCellId or not start.position or not destination.position
+        or start.cell.isInterior or destination.cell.isInterior then
+        return "unavailable", nil, "terrain_unsupported"
     end
     local state, grid = self:GetCellState(start.cell)
     if state ~= "ready" or not grid then
-        return state, nil
+        return state, nil, state == "pending" and "terrain_pending" or "terrain_unavailable"
     end
     options = options or {}
+    if options.validateObstacles == false then
+        local originX = start.cell.gridX * cellutil.exteriorCellSize
+        local originY = start.cell.gridY * cellutil.exteriorCellSize
+        for _, position in ipairs({ start.position, destination.position }) do
+            if position.x < originX or position.x >= originX + cellutil.exteriorCellSize
+                or position.y < originY or position.y >= originY + cellutil.exteriorCellSize then
+                return "unavailable", nil, "terrain_unsupported"
+            end
+        end
+        local path = grid:FindPath(start.position, destination.position)
+        if not path then
+            return "unavailable", nil, "no_path"
+        end
+        return "ready", path
+    end
     local maxReroutes = options.maxReroutes or 8
     for _ = 1, maxReroutes do
         local path = grid:FindPath(start.position, destination.position)

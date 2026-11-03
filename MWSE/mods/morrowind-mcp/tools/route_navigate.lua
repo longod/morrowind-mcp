@@ -37,6 +37,7 @@ local function NavigationStartFailure(message, failure)
     return jsonrpc.CallToolResult(jsonrpc.TextContent(message), jsonrpc.object({
         navigation_id = failure and failure.navigationId or nil,
         reason = failure and failure.reason or nil,
+        route_source = failure and failure.routeSource or nil,
         movement_started = false,
         travel_nodes = SerializeTravelNodes(failure and failure.travelNodes or nil),
     }), true)
@@ -54,9 +55,13 @@ function this.new(params)
         "Navigate the player character through the game world toward an intentional destination, " ..
         "such as an observed NPC, reference, location, or world-space coordinate. " ..
         "Navigation returns route node and waypoint counts; verify arrival with player, reference, or world state. " ..
-        "When navigation does not start, movement_started is false and travel_nodes contains compact reachable transitions " ..
+        "When pathgrid navigation does not start, movement_started is false and travel_nodes may contain compact reachable transitions " ..
         "with reference_id, kind, position, destination cell_id, and walk_distance; use mw-route-fetch for details. " ..
-        "Use cancel_navigation to stop an active route.",
+        "Use cancel_navigation to stop an active route. " ..
+        "route_source defaults to pathgrid. Experimental terrain navigation supports only one active exterior cell, " ..
+        "checks terrain passability without object-obstacle raycasts or replanning, and never falls back to pathgrid. " ..
+        "Terrain startup failures return an empty travel_nodes array without querying pathgrid travel nodes. " ..
+        "It retains the existing arrival and no-progress stopping conditions; rocks, walls, or actors may stop movement.",
         inputSchema = jsonrpc.InputSchema({
             action = jsonrpc.UntitledSingleSelectEnumSchema({ "navigate", "cancel_navigation" }, "Action",
                 "Method to navigate the player character or cancel active navigation.", "navigate"),
@@ -64,11 +69,14 @@ function this.new(params)
             position_y = jsonrpc.NumberSchema("Destination Y", "Destination Y coordinate in world space, in Morrowind game units."),
             position_z = jsonrpc.NumberSchema("Destination Z", "Destination Z coordinate in world space, in Morrowind game units."),
             cell_id = jsonrpc.StringSchema("Destination Cell", "Optional cell containing the destination.", nil, 64),
+            route_source = jsonrpc.UntitledSingleSelectEnumSchema({ "pathgrid", "terrain" }, "Route Source",
+                "Walking route source. terrain is experimental and limited to one active exterior cell without object-obstacle checks. Ignored for cancellation.", "pathgrid"),
         }, jsonrpc.array({ "action" })),
         outputSchema = jsonrpc.OutputSchema({
             navigation_id = jsonrpc.StringSchema("Navigation ID", "Identifies the latest server-wide navigation attempt; not a session ownership token."),
-            route_node_count = jsonrpc.NumberSchema("Route Node Count", "Number of pathgrid nodes in the started route.", 1),
+            route_node_count = jsonrpc.NumberSchema("Route Node Count", "Number of pathgrid nodes or terrain samples in the started route.", 1),
             waypoint_count = jsonrpc.NumberSchema("Waypoint Count", "Number of waypoints in the started route.", 1),
+            route_source = jsonrpc.StringSchema("Route Source", "Selected walking route source for this navigation attempt."),
             reason = jsonrpc.StringSchema("Reason", "Why navigation did not start."),
             movement_started = jsonrpc.BooleanSchema("Movement Started", "False when no route was started."),
             travel_nodes = jsonrpc.JsonArraySchema(),
@@ -79,7 +87,7 @@ function this.new(params)
 end
 
 function this:GetCapabilityConditions()
-    return "A game must be active and the player must be loaded. Without a walk-only route, the tool returns reachable travel nodes instead of moving."
+    return "A game must be active and the player must be loaded. In pathgrid mode, an unavailable walk-only route returns reachable travel-node candidates instead of moving. Experimental terrain startup failures return an empty travel_nodes array without querying pathgrid travel nodes."
 end
 
 function this:CanExecute(arguments, context)
@@ -163,7 +171,7 @@ function this:Execute(arguments, context)
             return NavigationStartFailure("The requested destination cell could not be resolved.")
         end
         local position = tes3vector3.new(arguments["position_x"], arguments["position_y"], arguments["position_z"])
-        local ok, message, navigation, failure = context.NavigatePlayer({ cell = destinationCell, position = position })
+        local ok, message, navigation, failure = context.NavigatePlayer({ cell = destinationCell, position = position }, arguments["route_source"])
         if not ok then
             return NavigationStartFailure(message or "Failed to start route navigation.", failure)
         end
@@ -171,6 +179,7 @@ function this:Execute(arguments, context)
             navigation_id = navigation and navigation.navigationId or nil,
             route_node_count = navigation and navigation.routeNodeCount or nil,
             waypoint_count = navigation and navigation.waypointCount or nil,
+            route_source = navigation and navigation.routeSource or nil,
         }), false)
     end
     return jsonrpc.CallToolResult(jsonrpc.TextContent("Unknown action"), nil, true)

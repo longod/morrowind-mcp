@@ -20,6 +20,7 @@ from run import (
     RecordDiagnosticProbes,
     RecordMemoryDebugDump,
     RecordWaitResponse,
+    WaitForMainMenu,
     WaitUntil,
     WaitUntilTimeout,
 )
@@ -173,7 +174,7 @@ class ScenarioTests(unittest.TestCase):
 class LifecycleTests(unittest.TestCase):
     """Verify replay prepares Morrowind input before executing operations."""
 
-    def test_prepares_input_after_server_ready(self) -> None:
+    def _RunReplay(self, *, no_foreground: bool = False, menu_error: Exception | None = None):
         events: list[str] = []
         configuration = {
             "Connection": {"host": "127.0.0.1", "port": 8765, "url": "http://127.0.0.1:8765"},
@@ -210,12 +211,13 @@ class LifecycleTests(unittest.TestCase):
             return response
 
         with (
-            patch.object(sys, "argv", ["run.py"]),
+            patch.object(sys, "argv", ["run.py"] + (["--no-foreground"] if no_foreground else [])),
             patch("run.LoadScenario", return_value=scenario),
             patch("run.GetConfiguration", return_value=configuration),
             patch("run.SetTestContext", side_effect=record("context")),
             patch("run.StartServer", side_effect=record("start")),
             patch("run.WaitForServer", side_effect=record("wait")),
+            patch("run.WaitForMainMenu", side_effect=menu_error or record("menu")) as wait_menu,
             patch("run.PrepareMorrowindInput", side_effect=prepare) as prepare_input,
             patch("run.InvokeInspector", side_effect=invoke),
             patch("run.WriteJson"),
@@ -225,10 +227,63 @@ class LifecycleTests(unittest.TestCase):
         ):
             result = Main()
 
+        return result, events, prepare_input, wait_menu
+
+    def test_prepares_input_after_main_menu_ready(self) -> None:
+        result, events, prepare_input, wait_menu = self._RunReplay()
         self.assertEqual(result, 0)
         prepare_input.assert_called_once()
-        self.assertLess(events.index("wait"), events.index("prepare"))
+        wait_menu.assert_called_once_with("http://127.0.0.1:8765")
+        self.assertLess(events.index("wait"), events.index("menu"))
+        self.assertLess(events.index("menu"), events.index("prepare"))
         self.assertLess(events.index("prepare"), events.index("invoke"))
+
+    def test_no_foreground_still_waits_for_main_menu(self) -> None:
+        result, events, prepare_input, wait_menu = self._RunReplay(no_foreground=True)
+        self.assertEqual(result, 0)
+        wait_menu.assert_called_once()
+        prepare_input.assert_not_called()
+        self.assertLess(events.index("menu"), events.index("invoke"))
+
+    def test_menu_timeout_does_not_prepare_input_or_execute_steps(self) -> None:
+        result, events, prepare_input, _ = self._RunReplay(menu_error=WaitUntilTimeout("menu timeout", {}))
+        self.assertEqual(result, 1)
+        prepare_input.assert_not_called()
+        self.assertNotIn("invoke", events)
+        self.assertIn("stop", events)
+        self.assertIn("remove", events)
+
+
+class MainMenuReadinessTests(unittest.TestCase):
+    """Wait for live menu actions rather than TCP or tool publication alone."""
+
+    def test_retries_errors_and_missing_controls_until_new_game_is_actionable(self) -> None:
+        documents = [
+            {"result": {"isError": True}},
+            {"result": {"structuredContent": {"actions": [
+                {"menu_name": "MenuOptions", "name": "MenuOptions_New_container", "actions": []},
+            ]}}},
+            {"result": {"structuredContent": {"actions": [
+                {"menu_name": "MenuOptions", "name": "MenuOptions_New_container", "actions": ["mouseClick"]},
+            ]}}},
+        ]
+        responses = [InspectorResponse(arguments=[], exit_code=0, stdout="", stderr="", document=document)
+                     for document in documents]
+        with patch("run.InvokeInspector", side_effect=responses) as invoke, patch("run.time.sleep") as sleep:
+            result = WaitForMainMenu("http://localhost", 10)
+        self.assertEqual(result, documents[-1])
+        self.assertEqual(invoke.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(invoke.call_args.args[1]["tool_name"], "mw-menu-fetch")
+
+    def test_timeout_retains_last_menu_observation(self) -> None:
+        document = {"result": {"structuredContent": {"actions": []}}}
+        response = InspectorResponse(arguments=[], exit_code=0, stdout="", stderr="", document=document)
+        with (patch("run.InvokeInspector", return_value=response), patch("run.time.sleep"),
+              patch("run.time.monotonic", side_effect=[0, 0, 2])):
+            with self.assertRaises(WaitUntilTimeout) as raised:
+                WaitForMainMenu("http://localhost", 1)
+        self.assertEqual(raised.exception.document, document)
 
 
 class InspectorResponseTests(unittest.TestCase):
