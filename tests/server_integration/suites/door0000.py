@@ -44,6 +44,9 @@ def VerifyRouteDiscovery(endpoint: str, timeout: int, invoke, evaluate, log) -> 
         "scope": "nearby",
     })
     actor_arguments = " ".join(actors.get("_arguments", []))
+    terrain = CallTool(endpoint, timeout, invoke, log, "mw-route-fetch", {"route_source": "terrain"})["result"]["structuredContent"]
+    if terrain.get("travel_nodes") != [] or "search_complete" in terrain or terrain.get("route_source") != "terrain":
+        raise RuntimeError(f"Unsupported interior terrain discovery has an invalid completion contract: {terrain}")
     actor_entries = actors["result"].get("structuredContent", {}).get("actors")
     if not isinstance(actor_entries, list):
         raise RuntimeError(f"mw-reference-fetch did not return an actors array: {actors}")
@@ -51,6 +54,7 @@ def VerifyRouteDiscovery(endpoint: str, timeout: int, invoke, evaluate, log) -> 
         "travel_node": node,
         "actor_count": len(actor_entries),
         "array_argument": actor_arguments,
+        "interior_terrain_discovery": terrain,
     }
 
 

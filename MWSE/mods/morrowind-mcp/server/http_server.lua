@@ -194,7 +194,11 @@ function this.new(params)
         end
     end
     instance.pathfinding = pathfinding.new({ onChanged = RequestVisualizationRefresh })
-    instance.terrainGridManager = terrainGridManager.new({ onChanged = RequestVisualizationRefresh })
+    instance.terrainGridManager = terrainGridManager.new({
+        onChanged = RequestVisualizationRefresh,
+        retainInactiveGrids = config.development.retainInactiveTerrainGrids == true,
+        getTravelDestinations = function() return instance.pathfinding.travelDestinationsByCellId end,
+    })
     instance.activeNavigator = nil
     instance.nextNavigationIndex = 0
     instance.sessions = {}
@@ -265,7 +269,7 @@ end
 ---@return string?
 ---@return MCP.NavigatorStartResult?
 ---@return MCP.NavigatorStartFailure?
-function this:StartPlayerNavigation(destination, routeSource)
+function this:StartPlayerNavigation(destination, routeSource, budget)
     if self.activeNavigator then
         self.activeNavigator:Release()
     end
@@ -291,7 +295,7 @@ function this:StartPlayerNavigation(destination, routeSource)
         end,
     })
     self.activeNavigator = instance
-    local ok, message, navigation, failure = instance:Start(destination, routeSource)
+    local ok, message, navigation, failure = instance:Start(destination, routeSource, budget)
     if not ok then
         -- Start can synchronously invoke onFinished; Release must not create a second terminal notification.
         instance:Release()
@@ -304,6 +308,7 @@ function this:StartPlayerNavigation(destination, routeSource)
         self.navigationState.reason = failure and failure.reason or
             (self.navigationState.reason ~= "idle" and self.navigationState.reason) or "start_failed"
         self.navigationState.message = message
+        self.navigationState.search_complete = failure and failure.searchComplete
         failure = failure or {}
         failure.navigationId = self.navigationId
         failure.reason = self.navigationState.reason
@@ -1192,6 +1197,14 @@ function this:OnToolsCall(params, request)
 
     local sessionId = request and self:GetSessionId(request.http_request) or nil
     local progressToken = self:GetProgressToken(params)
+    local searchBudget
+    local function RequestBudget(routeSource)
+        if not searchBudget then
+            local tuning = routeSource == "terrain" and self.terrainGridManager.parameters or self.pathfinding
+            searchBudget = require("morrowind-mcp.navigation.search_budget").new(tuning.searchLimits, tuning.clock)
+        end
+        return searchBudget
+    end
     ---@type MCP.ToolExecutionContext
     local context = {
         sessionId = sessionId,
@@ -1200,7 +1213,7 @@ function this:OnToolsCall(params, request)
             return self:NotifyProgress(sessionId, progressToken, progress, total, message)
         end,
         NavigatePlayer = function(destination, routeSource)
-            return self:StartPlayerNavigation(destination, routeSource)
+            return self:StartPlayerNavigation(destination, routeSource, RequestBudget(routeSource))
         end,
         CancelPlayerNavigation = function()
             return self:CancelPlayerNavigation()
@@ -1212,14 +1225,21 @@ function this:OnToolsCall(params, request)
             return self:GetPlayerNavigationState()
         end,
         IsDestinationWalkable = function(start, destination, routeSource)
+            local budget = RequestBudget(routeSource)
+            local path, reason, state
             if routeSource == "terrain" then
-                local _, path = self.terrainGridManager:FindPath(start, destination, { validateObstacles = false })
-                return path ~= nil
+                state, path, reason = self.terrainGridManager:FindPath(start, destination, { validateObstacles = false, budget = budget })
+            else
+                path, reason = self.pathfinding:FindPath(start, destination, { walkOnly = true, budget = budget })
             end
-            return self.pathfinding:FindPath(start, destination, { walkOnly = true }) ~= nil
+            if reason == "search_limit" or reason == "terrain_pending" or reason == "terrain_unavailable" then
+                return nil, { complete = false, reason = reason }
+            end
+            return path ~= nil, { complete = true }
         end,
-        FindReachableTravelNodes = function(start, destination)
-            return self.pathfinding:FindReachableTravelNodes(start, destination)
+        FindReachableTravelNodes = function(start, destination, routeSource)
+            local provider = routeSource == "terrain" and self.terrainGridManager or self.pathfinding
+            return provider:FindReachableTravelNodes(start, destination, { budget = RequestBudget(routeSource) })
         end,
     }
 
@@ -2035,6 +2055,7 @@ function this:Start()
     self:CreateNavigationVisualizer()
 
     self.enterFrameCallback = function(e)
+        self.terrainGridManager:SetRetainInactiveGrids(config.development.retainInactiveTerrainGrids == true)
         self:Listen(e)
         self:PollPrimitiveCondition(e)
         self:MaintainServerPings()

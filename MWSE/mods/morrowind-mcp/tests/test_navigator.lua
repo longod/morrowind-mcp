@@ -277,7 +277,7 @@ function this.Test()
         unitwind:mock(manager, "FindPath", function(_, _, _, options)
             stats.searches = stats.searches + 1
             unitwind:expect(options.validateObstacles).toBe(false)
-            if stats.failure then return "unavailable", nil, stats.failure end
+            if stats.failure and not (stats.fullPath and options.walkOnly == false) then return "unavailable", nil, stats.failure end
             return "ready", path
         end)
         local instance = navigator.new({ pathfinding = graph, terrainGridManager = manager })
@@ -321,8 +321,74 @@ function this.Test()
             unitwind:expect(failure.routeSource).toBe("terrain")
             unitwind:expect(table.size(failure.travelNodes)).toBe(0)
         end
-        unitwind:expect(stats.searches).toBe(4)
+        unitwind:expect(stats.searches).toBe(5)
         unitwind:expect(stats.starts + stats.releases).toBe(0)
+    end)
+
+    unitwind:test("Terrain seam duplicates do not append a duplicate final waypoint", function()
+        local instance, player, path = TerrainNavigator()
+        path.positions = { { x = 0, y = 0, z = 0 }, { x = 128, y = 0, z = 0 },
+            { x = 128, y = 0, z = 0 }, { x = 256, y = 0, z = 0 } }
+        local ok, _, result = instance:Start({ cell = player.cell, position = { x = 256, y = 0, z = 0 } }, "terrain")
+        unitwind:expect(ok).toBe(true)
+        assert(result)
+        unitwind:expect(result.routeNodeCount).toBe(3)
+        unitwind:expect(result.waypointCount).toBe(3)
+        instance:Release()
+    end)
+
+    unitwind:test("A tolerated seam height difference never adds a vertical waypoint", function()
+        local instance, player, path = TerrainNavigator()
+        path.positions = { { x = 0, y = 0, z = 0 }, { x = 128, y = 0, z = 0 }, { x = 128, y = 0, z = 0.0005 } }
+        path.transitions = { "walk", "walk", "seam" }
+        local ok, _, result = instance:Start({ cell = player.cell, position = { x = 128, y = 0, z = 0.0005 } }, "terrain")
+        unitwind:expect(ok).toBe(true)
+        assert(result)
+        unitwind:expect(result.routeNodeCount).toBe(2)
+        unitwind:expect(result.waypointCount).toBe(2)
+        unitwind:expect(instance.waypoints[2].position.z).toBe(0.0005)
+        instance:Release()
+    end)
+
+    unitwind:test("Pending terrain navigation remains unresolved even with complete discovery", function()
+        local instance, player, _, stats = TerrainNavigator()
+        stats.failure = "terrain_pending"
+        local ok, _, _, failure = instance:Start({ cell = player.cell, position = { x = 256, y = 0, z = 0 } }, "terrain")
+        unitwind:expect(ok).toBe(false)
+        assert(failure)
+        unitwind:expect(failure.reason).toBe("terrain_pending")
+        unitwind:expect(failure.searchComplete).toBe(false)
+        unitwind:expect(instance:GetState().search_complete).toBe(false)
+        unitwind:expect(stats.starts).toBe(0)
+    end)
+
+    unitwind:test("Proven terrain travel classification survives incomplete candidate discovery", function()
+        local instance, player, _, stats = TerrainNavigator()
+        stats.failure, stats.fullPath = "no_path", true
+        unitwind:mock(instance.terrainGridManager, "FindReachableTravelNodes", function(_, _, _, options)
+            options.budget.limited = true
+            return {}, { complete = false, reason = "search_limit" }
+        end)
+        local ok, _, _, failure = instance:Start({ cell = player.cell, position = { x = 256, y = 0, z = 0 } }, "terrain")
+        unitwind:expect(ok).toBe(false)
+        assert(failure)
+        unitwind:expect(failure.reason).toBe("requires_travel_activation")
+        unitwind:expect(failure.searchComplete).toBe(false)
+        unitwind:expect(instance:GetState().reason).toBe("requires_travel_activation")
+        unitwind:expect(stats.starts).toBe(0)
+    end)
+
+    unitwind:test("Search limit never starts input and is retained as incomplete", function()
+        local instance, player, _, stats = TerrainNavigator()
+        stats.failure = "search_limit"
+        local ok, _, _, failure = instance:Start({ cell = player.cell, position = { x = 256, y = 0, z = 0 } }, "terrain")
+        unitwind:expect(ok).toBe(false)
+        assert(failure)
+        unitwind:expect(failure.reason).toBe("search_limit")
+        unitwind:expect(failure.searchComplete).toBe(false)
+        unitwind:expect(instance:GetState().search_complete).toBe(false)
+        unitwind:expect(stats.searches).toBe(1)
+        unitwind:expect(stats.starts).toBe(0)
     end)
 
     unitwind:test("Terrain uses existing no-progress stopping and horizontal completion cleanup", function()

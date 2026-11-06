@@ -45,6 +45,22 @@ function this.Test()
         unitwind:expect(cellutil.ResolveOptionalId("Missing Cell", fallback)).toBe(nil)
     end)
 
+    unitwind:test("Terrain route locators use native positions but allow cache-only coordinates", function()
+        local current = { id = "same", isInterior = false, gridX = -2, gridY = -9 }
+        local position = { x = -8192, y = -70000, z = 100 }
+        local interior = { id = "Interior", isInterior = true }
+        unitwind:mock(tes3, "getCell", function(params)
+            if params.id == "Interior" then return interior end
+            unitwind:expect(params.position).toBe(position)
+            return nil
+        end)
+        local cached = cellutil.ResolveRouteLocator(nil, position, current, "terrain")
+        unitwind:expect(cached.cell).toBe(nil)
+        unitwind:expect(cached.position).toBe(position)
+        unitwind:expect(cellutil.ResolveRouteLocator("Interior", position, current, "terrain").cell).toBe(interior)
+        unitwind:expect(cellutil.ResolveRouteLocator(nil, position, current, "pathgrid").cell).toBe(current)
+    end)
+
     unitwind:test("GetNearbyActiveCells returns only the current interior cell", function()
         local interior = { id = "Balmora", isInterior = true }
         local cells = cellutil.GetNearbyActiveCells(interior, { x = 0, y = 0 }, { interior })

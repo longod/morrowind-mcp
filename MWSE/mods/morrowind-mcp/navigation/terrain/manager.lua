@@ -3,6 +3,10 @@ local builderModule = require("morrowind-mcp.navigation.terrain.builder")
 local raycast = require("morrowind-mcp.navigation.terrain.raycast")
 local quality = require("morrowind-mcp.navigation.terrain.quality")
 local defaultParameters = require("morrowind-mcp.navigation.terrain.parameters")
+local budgets = require("morrowind-mcp.navigation.search_budget")
+local search = require("morrowind-mcp.navigation.terrain.search")
+local gridModule = require("morrowind-mcp.navigation.terrain.grid")
+local diagnostics = require("morrowind-mcp.navigation.terrain.diagnostics")
 
 local this = {}
 
@@ -12,6 +16,8 @@ local this = {}
 ---@class MCP.TerrainGridJob
 ---@field handle mwseSafeObjectHandle Safe handle for the active exterior cell.
 ---@field builder MCP.TerrainGridBuilder Resumable builder owned until completion or cancellation.
+---@field gridX integer
+---@field gridY integer
 
 ---@class MCP.TerrainQualityResolutionResult
 ---@field resolution integer Sampling interval in world units.
@@ -51,6 +57,14 @@ local this = {}
 ---@field pending_cell_ids MCP.CellIdentityKey[]
 ---@field interval number
 ---@field budget_mode MCP.TerrainGridBudgetMode
+---@field retain_inactive_grids boolean
+---@field active_count integer
+---@field active_ready_count integer
+---@field resident_ready_count integer
+---@field resident_sample_count integer
+---@field estimated_retained_bytes integer Dense-array payload estimate, not process memory.
+---@field active_cell_ids MCP.CellIdentityKey[]
+---@field last_search table? Most recent terrain query diagnostics, distinct from resident payload estimates.
 
 ---@class MCP.TerrainQualityStatus
 ---@field state MCP.TerrainQualityState
@@ -64,11 +78,15 @@ local this = {}
 ---@class MCP.TerrainFindPathOptions
 ---@field maxReroutes integer? Maximum static-obstacle edges learned before giving up.
 ---@field validateObstacles boolean? False returns a terrain-only candidate without obstacle rays or learning.
+---@field budget MCP.SearchBudget? Shared request-local budget, never reset by fallback or reroutes.
+---@field walkOnly boolean? False includes directed exterior travel for classification only.
 
----@alias MCP.TerrainPathFailureReason "terrain_pending"|"terrain_unavailable"|"terrain_unsupported"|"no_path"
+---@alias MCP.TerrainPathFailureReason "terrain_pending"|"terrain_unavailable"|"terrain_unsupported"|"no_path"|"search_limit"
 
 ---@class MCP.TerrainGridManagerParams
 ---@field parameters MCP.TerrainParameters? Internal terrain tuning override.
+---@field retainInactiveGrids boolean? Default false.
+---@field getTravelDestinations (fun(): MCP.PathfindingTravelDestinationsByCellId)? Primitive door observations.
 ---@field builderFactory (fun(params: MCP.TerrainGridBuilderParams): MCP.TerrainGridBuilder)? Injectable builder constructor.
 ---@field segmentValidator (fun(start: MCP.PathfindingPosition, destination: MCP.PathfindingPosition, params: MCP.TerrainSegmentValidationParams?): MCP.TerrainSegmentValidationResult)? Injectable obstacle validator.
 ---@field qualityEvaluator (fun(referenceSampler: MCP.TerrainHeightSampler, grid: MCP.TerrainGrid, validationInterval: number): MCP.TerrainHeightMetrics)? Injectable quality evaluator.
@@ -76,12 +94,24 @@ local this = {}
 
 ---@class MCP.TerrainGridManager
 ---@field logger mwseLogger
+---@field lastSearch table?
+---@field failureTrace table? Bounded latest failed-query state, consumed by GetStatus or lifecycle invalidation.
 ---@field parameters MCP.TerrainParameters
 ---@field builderFactory fun(params: MCP.TerrainGridBuilderParams): MCP.TerrainGridBuilder
 ---@field segmentValidator fun(start: MCP.PathfindingPosition, destination: MCP.PathfindingPosition, params: MCP.TerrainSegmentValidationParams?): MCP.TerrainSegmentValidationResult
 ---@field qualityEvaluator fun(referenceSampler: MCP.TerrainHeightSampler, grid: MCP.TerrainGrid, validationInterval: number): MCP.TerrainHeightMetrics
 ---@field jobs table<MCP.CellIdentityKey, MCP.TerrainGridJob>
 ---@field grids table<MCP.CellIdentityKey, MCP.TerrainGrid>
+---@field activeCellIds table<MCP.CellIdentityKey, boolean>
+---@field gridCellIds table<integer, table<integer, MCP.CellIdentityKey>>
+---@field retainInactiveGrids boolean
+---@field getTravelDestinations fun(): MCP.PathfindingTravelDestinationsByCellId
+---@field SetRetainInactiveGrids fun(self: MCP.TerrainGridManager, enabled: boolean)
+---@field DeactivateCell fun(self: MCP.TerrainGridManager, cellId: MCP.CellIdentityKey)
+---@field RegisterGrid fun(self: MCP.TerrainGridManager, grid: MCP.TerrainGrid)
+---@field GetGridAt fun(self: MCP.TerrainGridManager, x: integer, y: integer): MCP.TerrainGrid?, boolean
+---@field Locate fun(self: MCP.TerrainGridManager, locator: MCP.PathfindingLocator): MCP.TerrainGrid?, MCP.TerrainPathFailureReason?
+---@field FindReachableTravelNodes fun(self: MCP.TerrainGridManager, start: MCP.PathfindingLocator, destination: MCP.PathfindingLocator?, options: MCP.TerrainFindPathOptions?): MCP.PathfindingTravelNode[], MCP.SearchMetadata
 ---@field queue MCP.CellIdentityKey[]
 ---@field cellActivatedCallback fun(e: cellActivatedEventData)?
 ---@field cellDeactivatedCallback fun(e: cellDeactivatedEventData)?
@@ -119,6 +149,10 @@ function this.new(params)
         onChanged = params.onChanged,
         jobs = {},
         grids = {},
+        gridCellIds = {},
+        activeCellIds = {},
+        retainInactiveGrids = params.retainInactiveGrids == true,
+        getTravelDestinations = params.getTravelDestinations or function() return {} end,
         queue = {},
         qualityComparison = nil,
     }
@@ -135,7 +169,11 @@ function this:QueueCell(cell)
         return false
     end
     local cellId = cellutil.GetIdentityKey(cell)
-    if not cellId or self.jobs[cellId] or self.grids[cellId] then
+    if not cellId then return false end
+    local wasActive = self.activeCellIds[cellId]
+    self.activeCellIds[cellId] = true
+    if self.grids[cellId] and not wasActive and self.onChanged then self.onChanged("terrain", cellId) end
+    if self.jobs[cellId] or self.grids[cellId] then
         return false
     end
     local handle = tes3.makeSafeObjectHandle(cell)
@@ -146,7 +184,9 @@ function this:QueueCell(cell)
         maxClimb = self.parameters.maxClimb,
         triangleStorageMode = "soa",
     })
-    self.jobs[cellId] = { handle = handle, builder = builder }
+    self.jobs[cellId] = { handle = handle, builder = builder, gridX = cell.gridX, gridY = cell.gridY }
+    self.gridCellIds[cell.gridX] = self.gridCellIds[cell.gridX] or {}
+    self.gridCellIds[cell.gridX][cell.gridY] = cellId
     if tes3.player and tes3.player.cell == cell then
         table.insert(self.queue, 1, cellId)
     else
@@ -159,13 +199,24 @@ end
 --- Queue entries are removed as well so a deactivated cell cannot resume on a later frame.
 ---@param cellId MCP.CellIdentityKey
 function this:RemoveCell(cellId)
+    self.failureTrace, self.lastSearch = nil, nil
     local job = self.jobs[cellId]
     if job then
         job.builder:Cancel()
+        local column = self.gridCellIds[job.gridX]
+        if column and column[job.gridY] == cellId then
+            column[job.gridY] = nil
+            if table.size(column) == 0 then self.gridCellIds[job.gridX] = nil end
+        end
         self.jobs[cellId] = nil
     end
     local grid = self.grids[cellId]
     if grid then
+        local column = self.gridCellIds[grid.gridX]
+        if column and column[grid.gridY] == cellId then
+            column[grid.gridY] = nil
+            if table.size(column) == 0 then self.gridCellIds[grid.gridX] = nil end
+        end
         grid:Release()
         self.grids[cellId] = nil
         if self.onChanged then
@@ -179,8 +230,69 @@ function this:RemoveCell(cellId)
     end
 end
 
+--- Completed numeric snapshots may outlive activation; builders and safe handles never do.
+function this:DeactivateCell(cellId)
+    self.failureTrace, self.lastSearch = nil, nil
+    self.activeCellIds[cellId] = nil
+    if not self.retainInactiveGrids or self.jobs[cellId] then
+        self:RemoveCell(cellId)
+    elseif self.onChanged then
+        self.onChanged("terrain", cellId)
+    end
+end
+
+--- Apply retention changes once, releasing only inactive snapshots without forcing garbage collection.
+function this:SetRetainInactiveGrids(enabled)
+    enabled = enabled == true
+    if enabled == self.retainInactiveGrids then return end
+    self.retainInactiveGrids = enabled
+    if not enabled then
+        local inactive = {}
+        for cellId in pairs(self.grids) do
+            if not self.activeCellIds[cellId] then inactive[#inactive + 1] = cellId end
+        end
+        for _, cellId in ipairs(inactive) do self:RemoveCell(cellId) end
+    end
+end
+
+--- Register and resolve resident grids without retaining or reacquiring engine cell objects.
+function this:RegisterGrid(grid)
+    self.failureTrace, self.lastSearch = nil, nil
+    self.grids[grid.cellId] = grid
+    self.gridCellIds[grid.gridX] = self.gridCellIds[grid.gridX] or {}
+    self.gridCellIds[grid.gridX][grid.gridY] = grid.cellId
+end
+
+function this:GetGridAt(gridX, gridY)
+    local column = self.gridCellIds[gridX]
+    local cellId = column and column[gridY]
+    if cellId then return self.grids[cellId], self.jobs[cellId] ~= nil end
+    return nil, false
+end
+
+--- World coordinates select exterior data; an explicit interior is never silently reinterpreted.
+function this:Locate(locator)
+    if not locator or not locator.position or (locator.cell and locator.cell.isInterior) then
+        return nil, "terrain_unsupported"
+    end
+    local gridX = math.floor(locator.position.x / cellutil.exteriorCellSize)
+    local gridY = math.floor(locator.position.y / cellutil.exteriorCellSize)
+    local grid, pending = self:GetGridAt(gridX, gridY)
+    if grid then return grid end
+    -- Direct identity lookup also supports existing injected grids and pending fixtures.
+    if locator.cell and locator.cell.gridX == gridX and locator.cell.gridY == gridY then
+        local cellId = cellutil.GetIdentityKey(locator.cell)
+        if cellId then
+            if self.grids[cellId] then return self.grids[cellId] end
+            pending = pending or self.jobs[cellId] ~= nil
+        end
+    end
+    return nil, pending and "terrain_pending" or "terrain_unavailable"
+end
+
 --- Release all active jobs and completed grids while preserving registered event callbacks.
 function this:Clear()
+    self.failureTrace = nil
     local cellIds = {}
     for cellId in pairs(self.jobs) do
         table.insert(cellIds, cellId)
@@ -194,6 +306,10 @@ function this:Clear()
         self:RemoveCell(cellId)
     end
     self.queue = {}
+    self.gridCellIds = {}
+    self.activeCellIds = {}
+    self.lastSearch = nil
+    self:CancelQualityComparison()
 end
 
 --- Discover the engine's current exterior active set and queue any missing grids.
@@ -226,7 +342,7 @@ function this:Step()
         timeCheckInterval = self.parameters.timeCheckInterval,
     })
     if state == "ready" then
-        self.grids[cellId] = job.builder.grid
+        self:RegisterGrid(job.builder.grid)
         self.jobs[cellId] = nil
         table.remove(self.queue, 1)
         local samplerMetrics = job.builder.samplerMetrics
@@ -436,9 +552,34 @@ end
 --- Return primitive lifecycle data suitable for diagnostics and integration tests.
 ---@return MCP.TerrainGridManagerStatus
 function this:GetStatus()
+    if self.failureTrace then
+        local trace = self.failureTrace
+        self.failureTrace = nil
+        if self.lastSearch then
+            self.lastSearch.diagnostics = diagnostics.Build(trace, function(x, y) return self:GetGridAt(x, y) end)
+            local details = self.lastSearch.diagnostics
+            self.logger:info("Terrain failure diagnostics: reason=%s state=%s reached=%d goalComponent=%d overlap=%d diagnosticMilliseconds=%.3f",
+                tostring(self.lastSearch.reason), details.state, details.reachable_count or 0,
+                details.goal_component and details.goal_component.count or 0,
+                details.goal_component and details.goal_component.start_settled_overlap or 0, details.duration_milliseconds)
+        end
+    end
     local readyCellIds = table.keys(self.grids, true)
     local pendingCellIds = table.keys(self.jobs, true)
+    local activeReady, samples = 0, 0
+    for cellId, grid in pairs(self.grids) do
+        if self.activeCellIds[cellId] then activeReady = activeReady + 1 end
+        samples = samples + (grid.width or 0) * (grid.height or 0)
+    end
     return {
+        retain_inactive_grids = self.retainInactiveGrids,
+        active_count = table.size(self.activeCellIds),
+        active_ready_count = activeReady,
+        resident_ready_count = table.size(readyCellIds),
+        resident_sample_count = samples,
+        estimated_retained_bytes = samples * 24,
+        last_search = self.lastSearch,
+        active_cell_ids = table.keys(self.activeCellIds, true),
         enabled = self.simulateCallback ~= nil,
         ready_count = table.size(readyCellIds),
         pending_count = table.size(pendingCellIds),
@@ -450,9 +591,9 @@ function this:GetStatus()
     }
 end
 
---- Find and validate a route within one completed terrain grid.
+--- Find and optionally validate a route across completed resident exterior grids.
 --- Static hits block the discovered edge and restart A*; actors and moving objects remain transient.
---- Explicitly disabling validation returns a same-cell terrain candidate without obstacle learning.
+--- Explicitly disabling validation returns a terrain candidate without obstacle learning.
 ---@param start MCP.PathfindingLocator
 ---@param destination MCP.PathfindingLocator
 ---@param options MCP.TerrainFindPathOptions?
@@ -460,57 +601,183 @@ end
 ---@return MCP.TerrainGridPath? path
 ---@return MCP.TerrainPathFailureReason? reason
 function this:FindPath(start, destination, options)
-    local startCellId = cellutil.GetIdentityKey(start.cell)
-    local destinationCellId = cellutil.GetIdentityKey(destination.cell)
-    if not startCellId or startCellId ~= destinationCellId or not start.position or not destination.position
-        or start.cell.isInterior or destination.cell.isInterior then
-        return "unavailable", nil, "terrain_unsupported"
-    end
-    local state, grid = self:GetCellState(start.cell)
-    if state ~= "ready" or not grid then
-        return state, nil, state == "pending" and "terrain_pending" or "terrain_unavailable"
-    end
     options = options or {}
-    if options.validateObstacles == false then
-        local originX = start.cell.gridX * cellutil.exteriorCellSize
-        local originY = start.cell.gridY * cellutil.exteriorCellSize
-        for _, position in ipairs({ start.position, destination.position }) do
-            if position.x < originX or position.x >= originX + cellutil.exteriorCellSize
-                or position.y < originY or position.y >= originY + cellutil.exteriorCellSize then
-                return "unavailable", nil, "terrain_unsupported"
-            end
-        end
-        local path = grid:FindPath(start.position, destination.position)
-        if not path then
-            return "unavailable", nil, "no_path"
-        end
-        return "ready", path
+    self.failureTrace, self.lastSearch = nil, nil
+    local budget = options.budget or budgets.new(self.parameters.searchLimits, self.parameters.clock)
+    local grid, reason = self:Locate(start)
+    if not grid then return reason == "terrain_pending" and "pending" or "unavailable", nil, reason end
+    local destinationGrid
+    destinationGrid, reason = self:Locate(destination)
+    if not destinationGrid then return reason == "terrain_pending" and "pending" or "unavailable", nil, reason end
+    local searchOptions = { budget = budget, destinationGrid = destinationGrid, walkOnly = options.walkOnly ~= false,
+        getGrid = function(x, y) return self:GetGridAt(x, y) end }
+    if options.walkOnly == false then
+        local _, travel = self:PrepareTravel(budget)
+        if budget.limited then return "unavailable", nil, "search_limit" end
+        searchOptions.travel = travel
     end
-    local maxReroutes = options.maxReroutes or 8
+    local maxReroutes = options.validateObstacles == false and 1 or (options.maxReroutes or 8)
     for _ = 1, maxReroutes do
-        local path = grid:FindPath(start.position, destination.position)
+        searchOptions.trace = { maxSamples = diagnostics.maxTraceSamples }
+        local path
+        path, reason = grid:FindPath(start.position, destination.position, searchOptions)
+        self.lastSearch = { start_cell_id = grid.cellId, destination_cell_id = destinationGrid.cellId,
+            reason = reason, expansions = budget.expansions, operations = budget.operations,
+            elapsed_milliseconds = (budget.clock() - budget.started) * 1000,
+            settled_cell_ids = table.keys(budget.terrainCells or {}, true), seam_edges = budget.terrainSeams or 0,
+            sampled_lua_heap_peak_delta_kilobytes = budget.peakLuaKilobytes - budget.startedLuaKilobytes }
+        local function Position(position) return { x = position.x, y = position.y, z = position.z } end
+        self.lastSearch.start_position, self.lastSearch.goal_position = Position(start.position), Position(destination.position)
         if not path then
-            return "unavailable", nil
+            reason = reason or "no_path"
+            local trace = searchOptions.trace
+            trace.startPosition, trace.goalPosition = self.lastSearch.start_position, self.lastSearch.goal_position
+            self.failureTrace = trace
+            return reason == "terrain_pending" and "pending" or "unavailable", nil, reason
         end
+        if options.validateObstacles == false then return "ready", path end
         local blocked = false
         for index = 1, table.size(path.indices) - 1 do
-            local validation = self.segmentValidator(path.positions[index], path.positions[index + 1], {
-                ignore = tes3.player and { tes3.player } or nil,
-            })
-            if not validation.clear then
-                -- Only the first obstruction is learned per attempt; rerunning A* may avoid all later segments.
-                if grid:SetEdgeBlocked(path.indices[index], path.indices[index + 1], true) and self.onChanged then
-                    self.onChanged("terrain", startCellId)
+            if not budget:Work() then return "unavailable", nil, "search_limit" end
+            local cellId = path.cellIds and path.cellIds[index] or cellutil.GetIdentityKey(start.cell)
+            local edgeGrid = self.grids[cellId]
+            local kind = path.transitions and path.transitions[index + 1] or "walk"
+            if kind == "walk" then
+                if edgeGrid.storage and not self.activeCellIds[cellId] then
+                    return "unavailable", nil, "terrain_unavailable"
                 end
-                blocked = true
-                break
+                local validation = self.segmentValidator(path.positions[index], path.positions[index + 1], {
+                    ignore = tes3.player and { tes3.player } or nil,
+                })
+                if not validation.clear then
+                    -- Learn only the first obstruction before searching again with the same request budget.
+                    if edgeGrid:SetEdgeBlocked(path.indices[index], path.indices[index + 1], true) and self.onChanged then
+                        self.onChanged("terrain", cellId)
+                    end
+                    blocked = true
+                    break
+                end
             end
         end
         if not blocked then
             return "ready", path
         end
     end
-    return "unavailable", nil
+    return "unavailable", nil, "no_path"
+end
+
+local function Distance(first, second)
+    return math.sqrt((first.x - second.x) ^ 2 + (first.y - second.y) ^ 2 + (first.z - second.z) ^ 2)
+end
+
+--- Attach primitive exterior door observations independently of pathgrid coverage.
+--- Attachments live only in this request, sharing nearest scans between fallback and discovery.
+function this:PrepareTravel(budget)
+    if budget.terrainTravel then return budget.terrainTravel.snapshots, budget.terrainTravel.edges end
+    local snapshots, edges, attachments, pendingSources = {}, {}, {}, false
+    local function Attach(grid, position)
+        if not grid then return nil end
+        local key = grid.cellId .. "/" .. position.x .. "/" .. position.y .. "/" .. position.z
+        if attachments[key] == nil then
+            local index = grid:FindNearestWalkable(position, budget)
+            attachments[key] = index and search.Node(grid, index) or false
+        end
+        return attachments[key] or nil
+    end
+    for _, observed in pairs(self.getTravelDestinations()) do
+        if not budget:Work() then break end
+        for _, snapshot in ipairs(observed) do
+            if not budget:Work() then break end
+            if snapshot.sourceIsInterior == false and snapshot.destinationIsInterior == false then
+                if self.jobs[snapshot.sourceCellId] then pendingSources = true end
+                local source = Attach(self.grids[snapshot.sourceCellId], snapshot.doorPosition)
+                local target = Attach(self.grids[snapshot.destinationCellId], snapshot.markerPosition)
+                if source then
+                    snapshots[#snapshots + 1] = { snapshot = snapshot, source = source, target = target }
+                    if target then
+                        local cost = Distance(source.grid:WorldPosition(source.index), snapshot.doorPosition)
+                            + Distance(target.grid:WorldPosition(target.index), snapshot.markerPosition)
+                        edges[source.key] = edges[source.key] or {}
+                        edges[source.key][#edges[source.key] + 1] = { node = target, cost = cost, distance = cost, kind = "travel" }
+                    end
+                end
+            end
+        end
+    end
+    budget.terrainTravel = { snapshots = snapshots, edges = edges, pendingSources = pendingSources }
+    return snapshots, edges
+end
+
+--- Discover terrain doors with one walk-only forward tree and one actual reverse target tree.
+function this:FindReachableTravelNodes(start, destination, options)
+    options = options or {}
+    local budget = options.budget or budgets.new(self.parameters.searchLimits, self.parameters.clock)
+    local grid, readiness = self:Locate(start)
+    if readiness == "terrain_unsupported" then return {}, { complete = true } end
+    if not grid then return {}, { complete = false, reason = readiness } end
+    local snapshots = self:PrepareTravel(budget)
+    local nodes, targets, attachedBySource = {}, {}, {}
+    for _, attached in ipairs(snapshots) do
+        if not budget:Work() then break end
+        targets[attached.source.key] = true
+        attachedBySource[attached.source.key] = attachedBySource[attached.source.key] or {}
+        table.insert(attachedBySource[attached.source.key], attached)
+    end
+    if #snapshots == 0 or budget.limited then
+        local pending = budget.terrainTravel.pendingSources
+        return nodes, { complete = not budget.limited and not pending,
+            reason = budget.limited and "search_limit" or (pending and "terrain_pending" or nil) }
+    end
+    local startIndex = grid and grid:FindNearestWalkable(start.position, budget)
+    if not startIndex then return nodes, { complete = not budget.limited, reason = budget.limited and "search_limit" or nil } end
+    local byKey, markers, reverseTargets = {}, {}, {}
+    local function Publish(attached, route)
+        local snapshot = attached.snapshot
+        local position = snapshot.doorPosition
+        local key = string.format("%s|%s|%.6f|%.6f|%.6f", snapshot.sourceCellId, snapshot.referenceId,
+            position.x, position.y, position.z)
+        local node = byKey[key]
+        if not node then
+            node = { referenceId = snapshot.referenceId, kind = "door", sourceCellId = snapshot.sourceCellId,
+                position = { x = position.x, y = position.y, z = position.z }, destinations = {},
+                walkDistance = route.distance, routeNodeCount = route.count }
+            byKey[key], nodes[#nodes + 1] = node, node
+        end
+        local marker = snapshot.markerPosition
+        local output = { cellId = snapshot.destinationCellName,
+            markerPosition = { x = marker.x, y = marker.y, z = marker.z }, targetRelation = destination and "unknown" or nil }
+        node.destinations[#node.destinations + 1] = output
+        if attached.target and destination then
+            reverseTargets[attached.target.key] = true
+            markers[#markers + 1] = { target = attached.target, output = output }
+        end
+    end
+    local searchOptions = { budget = budget, walkOnly = true, directions = gridModule.directions,
+        getGrid = function(x, y) return self:GetGridAt(x, y) end,
+        onTarget = function(key, route)
+            for _, attached in ipairs(attachedBySource[key] or {}) do
+                if not budget:Work() then break end
+                Publish(attached, route)
+            end
+        end }
+    local ignored, complete = search.Run(search.Node(grid, startIndex), targets, searchOptions)
+    local pending = searchOptions.pending == true or budget.terrainTravel.pendingSources
+    local targetGrid = destination and self:Locate(destination)
+    local targetIndex = targetGrid and targetGrid:FindNearestWalkable(destination.position, budget)
+    if targetIndex and #markers > 0 and not budget.limited then
+        searchOptions.reverse, searchOptions.pending = true, false
+        searchOptions.onTarget = nil
+        local reachable, reverseComplete = search.Run(search.Node(targetGrid, targetIndex), reverseTargets, searchOptions)
+        complete = complete and reverseComplete
+        for _, marker in ipairs(markers) do
+            marker.output.targetRelation = reachable[marker.target.key] and "known_route"
+                or (reverseComplete and not searchOptions.pending and "no_known_route" or "unknown")
+            if not reachable[marker.target.key] and searchOptions.pending then pending = true end
+        end
+    end
+    complete = complete and not budget.limited and not pending
+    table.sort(nodes, function(first, second) return first.walkDistance < second.walkDistance end)
+    return nodes, { complete = complete, reason = budget.limited and "search_limit" or (pending and "terrain_pending" or nil) }
 end
 
 --- Register active-cell and simulation callbacks, then bootstrap cells already active at server start.
@@ -519,7 +786,7 @@ function this:RegisterEventHandlers()
     self.cellDeactivatedCallback = function(e)
         local cellId = cellutil.GetIdentityKey(e.cell)
         if cellId then
-            self:RemoveCell(cellId)
+            self:DeactivateCell(cellId)
         end
     end
     self.loadedCallback = function()

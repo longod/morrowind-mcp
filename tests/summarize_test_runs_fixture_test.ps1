@@ -136,6 +136,33 @@ HTTP/1.1 500 Internal Server Error
         Assert-Equal $smokeSummary.version "1.1" "Summary schema version should identify MWSE analysis fields."
     }
 
+     $integrationDirectory = Join-Path $artifactsRoot "server_integration"
+     $imagePath = Join-Path $integrationDirectory "screenshot_${timestamp}_final_1.jpg"
+     Write-Fixture $imagePath "image"
+     $images = @(
+          @{ kind = "final"; case_id = $null; requested_name = "final"; source = "source.jpg";
+              path = $imagePath; state = "saved"; error = $null },
+          @{ kind = "failure"; case_id = "case"; requested_name = "failure"; source = "missing.jpg";
+              path = (Join-Path $integrationDirectory "missing.jpg"); state = "missing"; error = "not written" },
+          @{ kind = "final"; case_id = $null; requested_name = "unavailable"; source = $null;
+              path = $null; state = "server_unavailable"; error = $null }
+     )
+     $integrationResultPath = Join-Path $integrationDirectory "result_$timestamp.json"
+     Write-Fixture $integrationResultPath (@{ screenshots = $images } | ConvertTo-Json -Depth 5)
+     $imageSummary = & $summarizeScriptPath -TestType server_integration -RunTimestamp $timestamp -ArtifactsRoot $artifactsRoot | ConvertFrom-Json
+     $imageEvidence = @($imageSummary.evidence | Where-Object { $_.kind -eq "screenshot" })
+     Assert-Equal $imageSummary.status "passed" "Screenshot evidence must not change the primary verdict."
+     Assert-Equal $imageSummary.counts.passed 1 "Screenshot evidence must not count as cases."
+     Assert-Equal $imageEvidence.Count 3 "All screenshot states should be retained."
+     Assert-Equal $imageEvidence[0].exists $true "Saved screenshot should exist."
+     Assert-Equal $imageEvidence[0].state "saved" "Saved state should be retained."
+     Assert-Equal $imageEvidence[1].exists $false "Missing screenshot should remain missing."
+     Assert-Equal $imageEvidence[1].error "not written" "Screenshot errors should be retained."
+     Assert-Equal $imageEvidence[2].path $null "Unavailable screenshot must not invent a path."
+     Write-Fixture $integrationResultPath '{}'
+     $legacySummary = & $summarizeScriptPath -TestType server_integration -RunTimestamp $timestamp -ArtifactsRoot $artifactsRoot | ConvertFrom-Json
+     Assert-Equal $legacySummary.status "passed" "Older integration results without screenshots remain valid."
+
     Write-Output "[PASSED] summarize_test_runs MWSE analysis fixture"
 }
 finally {

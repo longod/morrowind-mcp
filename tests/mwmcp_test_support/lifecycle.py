@@ -81,7 +81,7 @@ def WaitForServer(host: str, port: int, timeout_seconds: int) -> None:
     raise LifecycleError(f"Server did not become reachable at {host}:{port}.")
 
 
-def PrepareMorrowindInput(repo_root: Path) -> None:
+def PrepareMorrowindInput(repo_root: Path) -> dict[str, Any]:
     """Foreground Morrowind and capture client input through the shared PowerShell helper."""
     script = repo_root / "tests" / "prepare_morrowind_input.ps1"
     completed = subprocess.run(["powershell.exe", "-NoProfile", "-File", str(script)], cwd=repo_root,
@@ -89,6 +89,8 @@ def PrepareMorrowindInput(repo_root: Path) -> None:
     if completed.returncode != 0:
         detail = completed.stderr.strip() or completed.stdout.strip()
         raise LifecycleError(f"Failed to prepare Morrowind input: {detail}")
+    return {"state": "prepared", "exit_code": completed.returncode,
+            "stdout": getattr(completed, "stdout", "") or "", "stderr": getattr(completed, "stderr", "") or ""}
 
 
 def StopServer(repo_root: Path) -> None:

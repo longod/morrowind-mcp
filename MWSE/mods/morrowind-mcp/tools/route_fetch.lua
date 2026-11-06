@@ -49,9 +49,11 @@ function this.new(params)
         "Travel transitions currently come from doors leading to another cell. " ..
         "mode=navigation reads the latest server-wide navigation state, including terminal results, even in menu mode. " ..
         "completed retains the existing horizontal waypoint arrival criterion; it does not guarantee interaction range, height, or visibility. " ..
-        "route_source defaults to pathgrid and selects only the optional destination query. Experimental terrain queries support one active exterior cell, " ..
+        "route_source defaults to pathgrid and selects destination and travel-node queries. Experimental terrain queries support completed neighboring exterior grids, " ..
         "return terrain-only candidates without object-obstacle checks, and never fall back to pathgrid. " ..
-        "Travel nodes remain pathgrid-based. mode=navigation reports the actual attempt regardless of route_source. This tool does not move the player.",
+        "Terrain uses active grids and optionally retained inactive grids, with exterior-to-exterior doors only. " ..
+        "Incomplete searches return search_complete=false and reason=search_limit, omit unknown destination_walkable, and leave unresolved target_relation unknown. " ..
+        "mode=navigation reports the actual attempt regardless of route_source. This tool does not move the player.",
         inputSchema = jsonrpc.InputSchema({
             mode = jsonrpc.UntitledSingleSelectEnumSchema({ "routes", "navigation" }, "Mode", "Read reachable routes or the latest navigation state. Destination arguments apply only to routes.", "routes"),
             position_x = jsonrpc.NumberSchema("Destination X", "Optional destination X coordinate in world space, in Morrowind game units."),
@@ -59,12 +61,14 @@ function this.new(params)
             position_z = jsonrpc.NumberSchema("Destination Z", "Optional destination Z coordinate in world space, in Morrowind game units."),
             cell_id = jsonrpc.StringSchema("Destination Cell", "Optional cell containing the destination.", nil, 64),
             route_source = jsonrpc.UntitledSingleSelectEnumSchema({ "pathgrid", "terrain" }, "Route Source",
-                "Optional destination's route source. terrain is experimental, same-active-exterior-cell-only and does not check object obstacles. Ignored in navigation mode.", "pathgrid"),
+                "Source for walking and travel-node discovery. terrain uses completed exterior grids without object-obstacle checks. Ignored in navigation mode.", "pathgrid"),
         }),
         outputSchema = jsonrpc.OutputSchema({
             navigation = jsonrpc.JsonObjectSchema(),
             destination_walkable = jsonrpc.BooleanSchema("Destination Walkable", "Whether a walking candidate is currently known from the selected source; terrain does not guarantee object-obstacle clearance."),
-            route_source = jsonrpc.StringSchema("Route Source", "Selected source for the optional destination query; travel nodes remain pathgrid-based."),
+            route_source = jsonrpc.StringSchema("Route Source", "Selected source for destination and travel-node discovery."),
+            search_complete = jsonrpc.BooleanSchema("Search Complete", "False when search limits leave results unresolved; omitted for complete searches."),
+            reason = jsonrpc.StringSchema("Reason", "search_limit, terrain_pending or terrain_unavailable when discovery is incomplete."),
             travel_nodes = jsonrpc.JsonArraySchema(),
         }),
         annotations = jsonrpc.ToolAnnotations(nil, true, false),
@@ -146,23 +150,30 @@ function this:Execute(arguments, context)
     local start = { cell = tes3.player.cell, position = tes3.player.position }
     local destination = nil
     if arguments["position_x"] ~= nil then
-        local destinationCell = cellutil.ResolveOptionalId(arguments["cell_id"], tes3.player.cell)
-        if not destinationCell then
+        destination = cellutil.ResolveRouteLocator(arguments["cell_id"],
+            tes3vector3.new(arguments["position_x"], arguments["position_y"], arguments["position_z"]),
+            tes3.player.cell, arguments["route_source"])
+        if not destination then
             return jsonrpc.CallToolResult(jsonrpc.TextContent("The requested destination cell could not be resolved."), nil, true)
         end
-        destination = {
-            cell = destinationCell,
-            position = tes3vector3.new(arguments["position_x"], arguments["position_y"], arguments["position_z"]),
-        }
     end
     local destinationWalkable = nil
+    local walkMetadata
     if destination then
-        destinationWalkable = context.IsDestinationWalkable(start, destination, arguments["route_source"])
+        destinationWalkable, walkMetadata = context.IsDestinationWalkable(start, destination, arguments["route_source"])
     end
-    local nodes = context.FindReachableTravelNodes(start, destination)
+    local nodes, metadata = context.FindReachableTravelNodes(start, destination, arguments["route_source"])
+    local incomplete = (walkMetadata and walkMetadata.complete == false) or (metadata and metadata.complete == false)
+    local searchComplete, reason
+    if incomplete then
+        searchComplete = false
+        reason = walkMetadata and walkMetadata.reason or (metadata and metadata.reason)
+    end
     return jsonrpc.CallToolResult(nil, jsonrpc.object({
         destination_walkable = destinationWalkable,
-        route_source = destination and (arguments["route_source"] or "pathgrid") or nil,
+        route_source = arguments["route_source"] or "pathgrid",
+        search_complete = searchComplete,
+        reason = reason,
         travel_nodes = SerializeTravelNodes(nodes),
     }), false)
 end

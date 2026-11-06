@@ -616,6 +616,35 @@ $evidence = @($sources | ForEach-Object {
     }
 })
 
+if ($TestType -eq "server_integration" -and (Test-Path -LiteralPath $paths.result -PathType Leaf)) {
+    try {
+        $resultDocument = Get-Content -LiteralPath $paths.result -Raw | ConvertFrom-Json
+        foreach ($image in @($resultDocument.screenshots)) {
+            if ($null -eq $image) { continue }
+            $imagePath = $null
+            $imageExists = $false
+            if (-not [string]::IsNullOrWhiteSpace($image.path)) {
+                $imagePath = Relative $image.path
+                $imageExists = Test-Path -LiteralPath $image.path -PathType Leaf
+            }
+            $evidence += [ordered]@{
+                kind = "screenshot"
+                capture_kind = $image.kind
+                case_id = $image.case_id
+                requested_name = $image.requested_name
+                source = $image.source
+                path = $imagePath
+                state = $image.state
+                error = $image.error
+                exists = $imageExists
+            }
+        }
+    }
+    catch {
+        $reasons += "Screenshot evidence could not be read: $($_.Exception.Message)"
+    }
+}
+
 $summary = [ordered]@{
     schema = "morrowind-mcp.test-run-summary"
     version = "1.1"

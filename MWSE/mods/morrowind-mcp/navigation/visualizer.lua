@@ -365,7 +365,7 @@ local function RefreshTerrainCell(self, cellId)
     end
     self.terrainShapes[cellId] = nil
     local grid = self.terrainGridManager.grids[cellId]
-    if grid and self.options.terrainEnabled and self.terrainRoot then
+    if grid and self.terrainGridManager.activeCellIds[cellId] and self.options.terrainEnabled and self.terrainRoot then
         local mesh = meshBuilder.BuildWalkableGridRibbonBatch(grid, self.options.terrainColor, self.options.terrainOffset, self.options.terrainWidth)
         local shape = CreateShape(self, "MorrowindMCP:Terrain:" .. cellId, mesh)
         if shape then
@@ -390,7 +390,7 @@ function this:Refresh()
         ClearTerrainShapes(self)
     elseif self.terrainRefreshAll then
         ClearTerrainShapes(self)
-        for cellId in pairs(self.terrainGridManager.grids) do
+        for cellId in pairs(self.terrainGridManager.activeCellIds) do
             RefreshTerrainCell(self, cellId)
         end
     else

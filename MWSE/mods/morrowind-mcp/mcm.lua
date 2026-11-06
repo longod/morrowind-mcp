@@ -242,6 +242,14 @@ local function OnModConfigReady(e)
                 end
             end
         })
+        dev:createOnOffButton({
+            label = "Retain Inactive Terrain Grids",
+            description = "Keep completed exterior terrain grids available for navigation after cells become inactive. Increases memory use until loading a save, disabling this option, or stopping the server. Applies without restarting; discarded grids are not restored.",
+            variable = mwse.mcm.createTableVariable({
+                id = "retainInactiveTerrainGrids",
+                table = config.development,
+            }),
+        })
         -- createLogLevelOptions happens error when at the required.
         dev:createDropdown({
             label = "Logging Level",

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import mock_open, patch
+from unittest.mock import Mock, mock_open, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT.parents[1]
@@ -17,8 +19,9 @@ sys.path.insert(0, str(TESTS))
 from case_api import CaseDefinition, CaseDefinitionError, Run, Scenario, Suite, Wait
 from mwmcp_test_support.inspector import InspectorResponse
 from mwmcp_test_support.lifecycle import LifecycleError, PrepareMorrowindInput, SetTestContext
-from runner import CaseExecutionError, CopyMwseLog, ExecuteSuite, GenerateSummary, IntegrationError, ListSaveNames, ReadinessFailed, ReadinessTimeout, WaitForReady
+from runner import CaseExecutionError, CopyMwseLog, ExecuteSuite, GenerateSummary, IntegrationError, ListSaveNames, ReadinessFailed, ReadinessTimeout, ScreenshotArtifacts, WaitForReady
 from suite_loader import LoadCases, LoadSuites
+from suites import initial_addamasartus, terrain_addamasartus, terrain_draren_thiralas, terrain_navigate
 import run as integration_run
 
 
@@ -96,6 +99,21 @@ class IntegrationRunnerTests(unittest.TestCase):
         self.assertEqual([record["status"] for record in context.exception.records], ["failed", "skipped", "skipped"])
         self.assertIn("[FAILED] read", "\n".join(log))
         self.assertIn("[SKIPPED] read", "\n".join(log))
+
+    def test_execute_suite_records_inspector_timeout_and_skips_remaining(self) -> None:
+        definition = CaseDefinition("read", {"method": "resources/read", "uri": "test"})
+        suite = Suite("test", None, (Run("read"), Wait(1), Scenario("later", lambda *args: None)))
+        log: list[str] = []
+        def Timeout(*args):
+            raise subprocess.TimeoutExpired("inspector", 16)
+        with self.assertRaises(CaseExecutionError) as context:
+            ExecuteSuite("http://test", suite, {"read": definition}, 1,
+                         Timeout, lambda document, assertions: [], log.append,
+                         on_failure=lambda kind, case_id: log.append(f"capture {kind} {case_id}"))
+        self.assertEqual([record["status"] for record in context.exception.records], ["failed", "skipped", "skipped"])
+        self.assertIn("[FAILED] read", "\n".join(log))
+        self.assertIn("timed out", context.exception.records[0]["error"])
+        self.assertLess(log.index("capture failure read"), log.index("[SKIPPED] later"))
 
     def test_execute_suite_runs_stateful_scenario(self) -> None:
         calls: list[str] = []
@@ -201,12 +219,13 @@ class IntegrationRunnerTests(unittest.TestCase):
         self.assertIn("-ServerIntegrationSaveName 'Nerevar''s Test'", command)
 
     def test_prepare_morrowind_input_uses_shared_script(self) -> None:
-        completed = type("Completed", (), {"returncode": 0})()
+        completed = type("Completed", (), {"returncode": 0, "stdout": "[WARN] foreground not verified", "stderr": ""})()
         with patch("mwmcp_test_support.lifecycle.subprocess.run", return_value=completed) as invoke:
-            PrepareMorrowindInput(Path("C:/repo"))
+            preparation = PrepareMorrowindInput(Path("C:/repo"))
         command = invoke.call_args.args[0]
         self.assertEqual(Path(command[-1]), Path("C:/repo/tests/prepare_morrowind_input.ps1"))
         self.assertNotIn("mouse_event", " ".join(command))
+        self.assertEqual(preparation, {"state": "prepared", "exit_code": 0, "stdout": completed.stdout, "stderr": ""})
 
     def test_prepare_morrowind_input_rejects_script_failure(self) -> None:
         completed = type("Completed", (), {"returncode": 1, "stdout": "", "stderr": "input unavailable"})()
@@ -240,6 +259,7 @@ class IntegrationRunnerTests(unittest.TestCase):
             patch("run.WaitForReady", side_effect=record("game-ready")),
             patch("run.PrepareMorrowindInput", side_effect=record("prepare")) as prepare_input,
             patch("run.ExecuteSuite", side_effect=record("execute")),
+            patch("run.ScreenshotArtifacts"),
             patch("run.GenerateSummary", return_value={"available": False, "warning": "not needed"}),
             patch("run.RemoveTestContext", side_effect=record("remove")),
             patch("pathlib.Path.open", mock_open()),
@@ -269,6 +289,7 @@ class IntegrationRunnerTests(unittest.TestCase):
             patch("run.WaitForReady"),
             patch("run.PrepareMorrowindInput") as prepare_input,
             patch("run.ExecuteSuite"),
+            patch("run.ScreenshotArtifacts"),
             patch("run.GenerateSummary", return_value={"available": False, "warning": "not needed"}),
             patch("run.RemoveTestContext"),
             patch("pathlib.Path.open", mock_open()),
@@ -290,6 +311,626 @@ class IntegrationRunnerTests(unittest.TestCase):
     def test_parser_accepts_no_foreground(self) -> None:
         with patch.object(sys, "argv", ["run.py", "--no-foreground"]):
             self.assertTrue(integration_run.CreateArgumentParser().parse_args().no_foreground)
+
+    def test_screenshot_capture_uses_ui_and_validated_resource_filename(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            configuration = {"Connection": {"url": "http://test"}, "Paths": {"modDataDir": directory}}
+            invoke = Mock()
+            screenshots = ScreenshotArtifacts(configuration, Path(directory) / "logs", "timestamp", "run-id", 1, invoke)
+            screenshots.connected = True
+            for kind, extension in (("failure", ".png"), ("final", ".jpg")):
+                ordinal = len(screenshots.records) + 1
+                name = f"screenshot_timestamp_{kind}_{ordinal}_run-id{extension}"
+                invoke.return_value = InspectorResponse([], 0, "", "", {
+                    "result": {"content": [{"type": "resource_link", "name": name}]}})
+                screenshots.Capture(kind, "case/unsafe:id" if kind == "failure" else None)
+                self.assertEqual(screenshots.records[-1]["state"], "requested")
+                self.assertEqual(Path(screenshots.records[-1]["source"]).name, name)
+                self.assertEqual(invoke.call_args.args[1]["arguments"], {
+                    "capture_with_ui": True, "file_name": name[:-4]})
+            self.assertNotEqual(screenshots.records[0]["requested_name"], screenshots.records[1]["requested_name"])
+
+    def test_screenshot_capture_errors_are_evidence_only(self) -> None:
+        errors = [RuntimeError("Inspector failed"), subprocess.TimeoutExpired("inspector", 16), OSError("unavailable")]
+        with tempfile.TemporaryDirectory() as directory:
+            configuration = {"Connection": {"url": "http://test"}, "Paths": {"modDataDir": directory}}
+            for error in errors:
+                with self.subTest(error=error):
+                    screenshots = ScreenshotArtifacts(configuration, Path(directory), "timestamp", "run-id", 1, Mock(side_effect=error))
+                    screenshots.connected = True
+                    screenshots.Capture("final")
+                    screenshots.WaitForFiles()
+                    screenshots.Copy()
+                    self.assertEqual(screenshots.records[0]["state"], "capture_failed")
+                    self.assertIn(type(error).__name__, screenshots.records[0]["error"])
+            for result in ({"isError": True}, {"content": []}, {"content": [{"type": "resource_link", "name": "../escape.jpg"}]}):
+                with self.subTest(result=result):
+                    invoke = Mock(return_value=InspectorResponse([], 0, "", "", {"result": result}))
+                    screenshots = ScreenshotArtifacts(configuration, Path(directory), "timestamp", "run-id", 1, invoke)
+                    screenshots.connected = True
+                    screenshots.Capture("final")
+                    self.assertEqual(screenshots.records[0]["state"], "capture_failed")
+
+    def test_screenshot_waits_for_nonempty_stable_file_then_copies_without_deleting(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            screenshots = ScreenshotArtifacts({"Connection": {"url": "http://test"}, "Paths": {"modDataDir": directory}},
+                                              root / "logs", "timestamp", "run-id", 1, None)
+            source, destination = root / "source.jpg", root / "logs" / "screenshot_timestamp_final_1.jpg"
+            record = {"state": "requested", "source": str(source), "path": str(destination), "error": None}
+            screenshots.records.append(record)
+            def WriteImage(seconds):
+                source.write_bytes(b"image")
+            with patch("runner.time.monotonic", return_value=0), patch("runner.time.sleep", side_effect=WriteImage) as sleep:
+                screenshots.WaitForFiles()
+            self.assertEqual(sleep.call_count, 2)
+            self.assertEqual(record["state"], "ready")
+            screenshots.Copy()
+            self.assertEqual(record["state"], "saved")
+            self.assertEqual(destination.read_bytes(), b"image")
+            self.assertTrue(source.is_file())
+
+    def test_screenshot_missing_or_copy_failed_is_retained(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            screenshots = ScreenshotArtifacts({"Connection": {"url": "http://test"}, "Paths": {"modDataDir": directory}},
+                                              root / "logs", "timestamp", "run-id", 1, None)
+            record = {"state": "requested", "source": str(root / "empty.jpg"), "path": str(root / "copy.jpg"), "error": None}
+            Path(record["source"]).touch()
+            screenshots.records.append(record)
+            with patch("runner.time.monotonic", side_effect=[0, 5]), patch("runner.time.sleep") as sleep:
+                screenshots.WaitForFiles()
+            self.assertEqual(record["state"], "missing")
+            sleep.assert_not_called()
+            record["state"] = "ready"
+            with patch("runner.shutil.copy2", side_effect=OSError("locked")):
+                screenshots.Copy()
+            self.assertEqual(record["state"], "copy_failed")
+
+    def test_runner_captures_before_shutdown_and_copies_afterwards(self) -> None:
+        configuration = {"Connection": {"host": "test", "port": 1, "url": "http://test"},
+                         "Paths": {"modDataDir": "C:/mod-data", "morrowindInstallDir": "C:/morrowind"}}
+        for failure_stage in (None, "case", "readiness", "prepare", "connection"):
+            with self.subTest(failure_stage=failure_stage):
+                events = []
+                artifacts = Mock(records=[], connected=False)
+                artifacts.Capture.side_effect = lambda kind, case_id=None: events.append(("capture", kind, artifacts.connected))
+                artifacts.WaitForFiles.side_effect = lambda: events.append(("wait",))
+                artifacts.Copy.side_effect = lambda: events.append(("copy",))
+                def Execute(*args, on_failure):
+                    if failure_stage == "case":
+                        on_failure("failure", "case")
+                        raise CaseExecutionError("case failed", [{"id": "case", "status": "failed"}])
+                    return []
+                with (
+                    patch.object(sys, "argv", ["run.py", "--suite", "suite"]),
+                    patch("run.GetConfiguration", return_value=configuration),
+                    patch("run.LoadCases", return_value={}),
+                    patch("run.LoadSuites", return_value={"suite": Suite("suite", None, ())}),
+                    patch("run.WriteJson") as write,
+                    patch("run.SetTestContext"), patch("run.StartServer"),
+                    patch("run.WaitForServer", side_effect=LifecycleError("connection") if failure_stage == "connection" else None),
+                    patch("run.WaitForReady", side_effect=ReadinessTimeout("readiness", None) if failure_stage == "readiness" else None),
+                    patch("run.PrepareMorrowindInput", side_effect=LifecycleError("prepare") if failure_stage == "prepare" else None,
+                          return_value={"state": "prepared", "stdout": "foreground confirmed"}),
+                    patch("run.ExecuteSuite", side_effect=Execute),
+                    patch("run.ScreenshotArtifacts", return_value=artifacts),
+                    patch("run.StopServer", side_effect=lambda *args: events.append(("stop",))),
+                    patch("run.CopyMwseLog", side_effect=lambda *args: events.append(("mwse",)) or {"state": "saved"}),
+                    patch("run.GenerateSummary", return_value={"available": False, "warning": "not needed"}),
+                    patch("run.RemoveTestContext"), patch("pathlib.Path.open", mock_open()),
+                ):
+                    exit_code = integration_run.Main()
+                self.assertEqual(exit_code, 0 if failure_stage is None else 1)
+                captures = [event[1] for event in events if event[0] == "capture"]
+                self.assertEqual(captures, ["final"] if failure_stage is None else ["failure", "final"])
+                self.assertLess(events.index(("wait",)), events.index(("stop",)))
+                self.assertLess(events.index(("stop",)), events.index(("copy",)))
+                self.assertLess(events.index(("mwse",)), events.index(("copy",)))
+                result = write.call_args_list[-1].args[1]
+                self.assertEqual(result["state"], "passed" if failure_stage is None else "failed")
+                if failure_stage is None:
+                    self.assertEqual(result["input_preparation"]["stdout"], "foreground confirmed")
+                if failure_stage == "connection":
+                    self.assertTrue(all(not event[2] for event in events if event[0] == "capture"))
+
+    def test_runner_screenshot_errors_preserve_verdict_cleanup_and_no_stop(self) -> None:
+        for mode in ("error", "timeout", "missing", "unavailable"):
+            for no_stop in (False, True):
+                with self.subTest(mode=mode, no_stop=no_stop), tempfile.TemporaryDirectory() as directory:
+                    configuration = {"Connection": {"host": "test", "port": 1, "url": "http://test"},
+                                     "Paths": {"modDataDir": directory, "morrowindInstallDir": directory}}
+                    def Invoke(endpoint, operation, timeout):
+                        if mode == "timeout":
+                            raise subprocess.TimeoutExpired("inspector", timeout)
+                        if mode == "error":
+                            raise RuntimeError("capture failed")
+                        name = operation["arguments"]["file_name"] + ".jpg"
+                        return InspectorResponse([], 0, "", "", {"result": {"content": [{"type": "resource_link", "name": name}]}})
+                    with (
+                        patch.object(sys, "argv", ["run.py", "--suite", "suite", "--no-foreground"] + (["--no-stop"] if no_stop else [])),
+                        patch("run.GetConfiguration", return_value=configuration),
+                        patch("run.LoadCases", return_value={}),
+                        patch("run.LoadSuites", return_value={"suite": Suite("suite", None, ())}),
+                        patch("run.WriteJson") as write,
+                        patch("run.SetTestContext"), patch("run.StartServer"),
+                        patch("run.WaitForServer", side_effect=LifecycleError("unavailable") if mode == "unavailable" else None),
+                        patch("run.WaitForReady"), patch("run.ExecuteSuite", return_value=[]),
+                        patch("run.InvokeInspector", side_effect=Invoke),
+                        patch("runner.time.monotonic", side_effect=[0, 5]),
+                        patch("run.StopServer") as stop,
+                        patch("run.CopyMwseLog", return_value={"state": "saved"}) as copy,
+                        patch("run.GenerateSummary", return_value={"available": False, "warning": "not needed"}),
+                        patch("run.RemoveTestContext") as cleanup, patch("pathlib.Path.open", mock_open()),
+                    ):
+                        exit_code = integration_run.Main()
+                    result = write.call_args_list[-1].args[1]
+                    expected = {"error": "capture_failed", "timeout": "capture_failed", "missing": "missing",
+                                "unavailable": "server_unavailable"}[mode]
+                    self.assertTrue(all(image["state"] == expected for image in result["screenshots"]))
+                    self.assertEqual(exit_code, 1 if mode == "unavailable" else 0)
+                    self.assertEqual(result["state"], "failed" if mode == "unavailable" else "passed")
+                    self.assertEqual(stop.call_count, 0 if no_stop else 1)
+                    self.assertEqual(copy.call_count, 0 if no_stop else 1)
+                    cleanup.assert_called_once()
+                    if mode != "unavailable":
+                        self.assertEqual(result["input_preparation"]["state"], "skipped")
+
+
+class TerrainScenarioTests(unittest.TestCase):
+    """Check fixed-cell cache prerequisites without moving the player or starting the game."""
+
+    def test_inactive_cache_visits_and_waits_each_fixed_cell_in_order(self) -> None:
+        events = []
+        final_status = {"active_cell_ids": ["exterior:same:-2,-7"],
+                        "ready_cell_ids": [terrain_navigate.EXPECTED_CELL, "exterior:same:-2,-7"],
+                        "resident_ready_count": 2, "active_ready_count": 1}
+        responses = [{"retain_inactive_grids": True}, final_status, {"destination_walkable": True}]
+
+        def WaitForGrid(endpoint, timeout, invoke, log, grid):
+            events.append(("wait", grid))
+            return {"grid": grid}
+
+        def Walk(endpoint, timeout, invoke, log, destination, grid):
+            events.append(("walk", grid, destination))
+            return {"grid": grid}
+
+        with (
+            patch.object(terrain_navigate, "CallTool", side_effect=[{"result": {"structuredContent": value}} for value in responses]),
+            patch.object(terrain_navigate, "WaitForActiveTerrain", side_effect=WaitForGrid),
+            patch.object(terrain_navigate, "WalkFixedTerrain", side_effect=Walk),
+        ):
+            result = terrain_navigate.VerifyInactiveCache("http://test", 1, None, None, lambda message: None)
+        self.assertEqual(events, [
+            ("wait", (-2, -8)), ("walk", (-2, -8), terrain_navigate.CROSS_CELL_DESTINATION),
+            ("wait", (-2, -7)), ("walk", (-2, -7), terrain_navigate.INACTIVE_CACHE_DESTINATION),
+        ])
+        self.assertEqual(result["grid_status"], final_status)
+        self.assertEqual(result["adjacent_crossing"], {"grid": (-2, -8)})
+
+    def test_inactive_cache_reports_failed_adjacent_crossing_without_attempting_far_cell(self) -> None:
+        with (
+            patch.object(terrain_navigate, "CallTool", return_value={"result": {"structuredContent": {"retain_inactive_grids": True}}}),
+            patch.object(terrain_navigate, "WaitForActiveTerrain") as wait,
+            patch.object(terrain_navigate, "WalkFixedTerrain", side_effect=RuntimeError("no_path")) as walk,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Inactive-cache prerequisite.*no_path"):
+                terrain_navigate.VerifyInactiveCache("http://test", 1, None, None, lambda message: None)
+        self.assertEqual(wait.call_count, 1)
+        self.assertEqual(walk.call_count, 1)
+        self.assertEqual(walk.call_args.args[-2:], (terrain_navigate.CROSS_CELL_DESTINATION, (-2, -8)))
+
+    def test_wait_for_fixed_grid_requires_both_active_and_ready(self) -> None:
+        cell_id = "exterior:fixed:-2,-7"
+        statuses = [{"ready_cell_ids": [cell_id]}, {"active_cell_ids": [cell_id]},
+                    {"active_cell_ids": [cell_id], "ready_cell_ids": [cell_id]}]
+        with (
+            patch.object(terrain_navigate, "CallTool", side_effect=[{"result": {"structuredContent": value}} for value in statuses]),
+            patch.object(terrain_navigate.time, "monotonic", return_value=0),
+            patch.object(terrain_navigate.time, "sleep") as sleep,
+        ):
+            status = terrain_navigate.WaitForActiveTerrain("http://test", 1, None, lambda message: None, (-2, -7))
+        self.assertEqual(status, statuses[-1])
+        self.assertEqual(sleep.call_count, 2)
+
+
+class AddamasartusScenarioTests(unittest.TestCase):
+    def Player(self):
+        return {"cell": {"id": "Seyda Neen", "isInterior": False, "gridX": -2, "gridY": -9},
+                "position": dict(initial_addamasartus.INITIAL_POSITION)}
+
+    def Door(self):
+        return {"id": initial_addamasartus.DOOR_REFERENCE,
+                "cell": {"id": "Bitter Coast Region", "isInterior": False, "gridX": -1, "gridY": -9},
+                "position": dict(initial_addamasartus.DOOR_POSITION),
+                "destination": {"cell": {"id": "Addamasartus", "isInterior": True},
+                                "marker": "tes3baseObject:DoorMarker"}}
+
+    def test_selects_only_exact_named_exterior_destination(self):
+        other = self.Door()
+        other["destination"] = {"cell": {"id": "Addamasartus Annex", "isInterior": True}}
+        door = self.Door()
+        door["destination"]["cell"]["id"] = "addamasartus"
+        selected = initial_addamasartus.SelectEntrance([other, door], self.Player())
+        self.assertEqual(selected["source_cell_id"], initial_addamasartus.DOOR_CELL)
+        self.assertEqual(selected["target_marker"], "tes3baseObject:DoorMarker")
+
+    def test_rejects_missing_or_ambiguous_named_doors(self):
+        for doors in ([], [self.Door(), self.Door()]):
+            with self.subTest(doors=doors), self.assertRaisesRegex(RuntimeError, "exactly one"):
+                initial_addamasartus.SelectEntrance(doors, self.Player())
+
+    def test_rejects_initial_identity_and_position_mismatches(self):
+        for field in ("cell", "position"):
+            player = self.Player()
+            if field == "cell":
+                player[field]["gridX"] = -1
+            else:
+                player[field]["x"] += 9
+            with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, "fixture changed"):
+                initial_addamasartus.SelectEntrance([self.Door()], player)
+
+    def test_parameterized_start_keeps_initial0000_default_unchanged(self):
+        fixture = initial_addamasartus.EntranceFixture(
+            "terrain0000", initial_addamasartus.INITIAL_CELL,
+            {"x": -12633.2, "y": -66858.3, "z": 142.991},
+            initial_addamasartus.DOOR_CELL, initial_addamasartus.DOOR_GRID,
+            initial_addamasartus.DOOR_REFERENCE, initial_addamasartus.DOOR_POSITION,
+            "Addamasartus", False, "observations_20261104_002119.json",
+        )
+        player = {**self.Player(), "position": dict(fixture.initial_position)}
+        initial_addamasartus.RequireInitial(self.Player())
+        initial_addamasartus.RequireInitial(player, fixture)
+        with self.assertRaisesRegex(RuntimeError, "initial0000 fixture changed"):
+            initial_addamasartus.RequireInitial(player)
+        with self.assertRaisesRegex(RuntimeError, "terrain0000 fixture changed"):
+            initial_addamasartus.RequireInitial(self.Player(), fixture)
+
+    def test_rejects_same_grid_and_changed_door_fixture(self):
+        for grid in (-2, 0):
+            door = self.Door()
+            door["cell"]["gridX"] = grid
+            with self.subTest(grid=grid), self.assertRaises(RuntimeError):
+                initial_addamasartus.SelectEntrance([door], self.Player())
+
+    def test_arrival_requires_actual_player_crossing_not_seam_statistics(self):
+        initial = self.Player()
+        final = {"cell": self.Door()["cell"], "position": self.Door()["position"]}
+        target = initial_addamasartus.SelectEntrance([self.Door()], initial)
+        completed = {"status": "completed", "active": False, "seam_edges": 100}
+        initial_addamasartus.RequireArrival([initial, final], completed, target)
+        distant = {"cell": final["cell"], "position": {**final["position"], "x": final["position"]["x"] + 49}}
+        for samples, state in (([initial], completed),
+                               ([initial, final], {"status": "failed", "active": False, "reason": "no_path"}),
+                               ([initial, distant], completed),
+                               ([initial, final], {"status": "completed", "active": True})):
+            with self.subTest(state=state), self.assertRaisesRegex(RuntimeError, "physical exterior crossing"):
+                initial_addamasartus.RequireArrival(samples, state, target)
+
+    def test_navigation_id_and_source_must_remain_stable(self):
+        initial_addamasartus.RequireNavigation({"navigation_id": "one", "route_source": "terrain"}, "one", "terrain")
+        for state in ({"navigation_id": "two", "route_source": "terrain"}, {"navigation_id": "one", "route_source": "pathgrid"}):
+            with self.subTest(state=state), self.assertRaisesRegex(RuntimeError, "identity/source"):
+                initial_addamasartus.RequireNavigation(state, "one", "terrain")
+
+    def test_timing_labels_do_not_confuse_client_latency_with_server_search(self):
+        samples = [{"client_call_latency_ms": 3000, "server_last_search": {"elapsed_milliseconds": 20}},
+                   {"client_call_latency_ms": 5000, "server_last_search": {"elapsed_milliseconds": 30}}]
+        timing = initial_addamasartus.SummarizeTimings(samples, "terrain")
+        self.assertEqual(timing["client_call_latency_ms"]["median"], 4000)
+        self.assertEqual(timing["server_last_search_elapsed_ms"]["median"], 25)
+        self.assertIn("NOT pure server", timing["client_timing_meaning"])
+        timing = initial_addamasartus.SummarizeTimings(samples, "pathgrid")
+        self.assertIsNone(timing["server_last_search_elapsed_ms"])
+        self.assertIn("unavailable", timing["server_timing_meaning"])
+
+    def ActivationResponses(self, failed=False):
+        return [{"structuredContent": {"target_id": initial_addamasartus.DOOR_REFERENCE}},
+                {"structuredContent": {"playerTarget": self.Door()}},
+                {"isError": failed}]
+
+    def test_activation_success_requires_the_named_interior_and_records_one_submission(self):
+        evidence = {}
+        target = initial_addamasartus.SelectEntrance([self.Door()], self.Player())
+        interior = {"cell": {"id": "Addamasartus", "isInterior": True}}
+        with (patch.object(initial_addamasartus, "Content", side_effect=self.ActivationResponses()) as call,
+              patch.object(initial_addamasartus, "Player", return_value=interior)):
+            initial_addamasartus.ActivateEntrance("test", 1, None, lambda message: None, target, evidence)
+        self.assertTrue(evidence["activation_submitted"])
+        self.assertTrue(evidence["door_transition_verified"])
+        self.assertEqual(evidence["after_activation"], interior)
+        self.assertGreaterEqual(evidence["activation_duration_seconds"], 0)
+        self.assertEqual(sum(call.args[4] == "mw-player-action" for call in call.call_args_list), 1)
+
+    def test_activation_rejects_a_different_interior_without_retry(self):
+        evidence = {}
+        target = initial_addamasartus.SelectEntrance([self.Door()], self.Player())
+        interior = {"cell": {"id": "Other Cave", "isInterior": True}}
+        with (patch.object(initial_addamasartus, "Content", side_effect=self.ActivationResponses()) as call,
+              patch.object(initial_addamasartus, "Player", return_value=interior)):
+            with self.assertRaisesRegex(RuntimeError, "different interior"):
+                initial_addamasartus.ActivateEntrance("test", 1, None, lambda message: None, target, evidence)
+        self.assertNotIn("door_transition_verified", evidence)
+        self.assertEqual(evidence["after_activation"], interior)
+        self.assertGreaterEqual(evidence["activation_duration_seconds"], 0)
+        self.assertEqual(sum(call.args[4] == "mw-player-action" for call in call.call_args_list), 1)
+
+    def test_failed_activation_is_not_retried_or_recorded_as_entry(self):
+        evidence = {}
+        target = initial_addamasartus.SelectEntrance([self.Door()], self.Player())
+        with patch.object(initial_addamasartus, "Content", side_effect=self.ActivationResponses(True)) as call:
+            with self.assertRaisesRegex(RuntimeError, "activation failed"):
+                initial_addamasartus.ActivateEntrance("test", 1, None, lambda message: None, target, evidence)
+        self.assertEqual(sum(call.args[4] == "mw-player-action" for call in call.call_args_list), 1)
+        self.assertNotIn("door_transition_verified", evidence)
+
+    def test_activation_timeout_retains_exterior_and_never_activates_twice(self):
+        evidence = {}
+        target = initial_addamasartus.SelectEntrance([self.Door()], self.Player())
+        with (patch.object(initial_addamasartus, "Content", side_effect=self.ActivationResponses()) as call,
+              patch.object(initial_addamasartus, "Player", return_value=self.Player()),
+              patch.object(initial_addamasartus.time, "monotonic", side_effect=[0, 0, 31])):
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                initial_addamasartus.ActivateEntrance("test", 1, None, lambda message: None, target, evidence)
+        self.assertEqual(sum(call.args[4] == "mw-player-action" for call in call.call_args_list), 1)
+        self.assertFalse(evidence["after_activation"]["cell"]["isInterior"])
+
+    def test_wrong_target_prevents_activation(self):
+        target = initial_addamasartus.SelectEntrance([self.Door()], self.Player())
+        responses = self.ActivationResponses()
+        responses[1]["structuredContent"]["playerTarget"]["destination"]["cell"]["id"] = "Other Cave"
+        with patch.object(initial_addamasartus, "Content", side_effect=responses) as call:
+            with self.assertRaisesRegex(RuntimeError, "not the fixed"):
+                initial_addamasartus.ActivateEntrance("test", 1, None, lambda message: None, target, {})
+        self.assertEqual(call.call_count, 2)
+
+    def test_final_sample_only_crossing_is_recorded_before_activation(self):
+        initial = self.Player()
+        final = {"cell": self.Door()["cell"], "position": self.Door()["position"]}
+        completed = {"navigation_id": "one", "route_source": "terrain", "status": "completed", "active": False}
+        responses = [{"structuredContent": {"activators": [self.Door()]}}]
+        responses += [{"structuredContent": {"route_source": "terrain", "destination_walkable": True}}] * 3
+        responses += [{"structuredContent": {"navigation_id": "one", "route_source": "terrain"}}]
+        grid = {"ready_cell_ids": [initial_addamasartus.INITIAL_CELL, initial_addamasartus.DOOR_CELL],
+                "pending_count": 0, "queued_count": 0}
+        with (patch.object(initial_addamasartus, "Content", side_effect=responses),
+              patch.object(initial_addamasartus, "Player", side_effect=[initial, initial, initial, final]),
+              patch.object(initial_addamasartus, "GridStatus", return_value=grid),
+              patch.object(initial_addamasartus, "Navigation", side_effect=[completed, {"active": False}]),
+              patch.object(initial_addamasartus, "ActivateEntrance") as activate):
+            evidence = initial_addamasartus.RunEntrance("test", 1, None, lambda message: None, "terrain")
+        self.assertEqual(len(evidence["cell_transitions"]), 1)
+        self.assertEqual(evidence["cell_transitions"][0]["from"], initial_addamasartus.INITIAL_CELL)
+        self.assertEqual(evidence["cell_transitions"][0]["to"], initial_addamasartus.DOOR_CELL)
+        self.assertEqual(evidence["cell_transitions"][0]["position"], final["position"])
+        activate.assert_called_once()
+
+    def test_inspector_timeout_keeps_evidence_and_fails(self):
+        logs = []
+        with (patch.object(initial_addamasartus, "Content", side_effect=subprocess.TimeoutExpired("Inspector", 30)),
+              patch.object(initial_addamasartus, "Player", return_value=self.Player()),
+              patch.object(initial_addamasartus, "Navigation", return_value={"active": False})):
+            with self.assertRaisesRegex(RuntimeError, "TimeoutExpired"):
+                initial_addamasartus.RunEntrance("test", 1, None, logs.append, "terrain")
+        evidence = json.loads(logs[-1].removeprefix("[ADDAMASARTUS EVIDENCE] "))
+        self.assertEqual(evidence["initial_player"], self.Player())
+        self.assertFalse(evidence["activation_submitted"])
+
+    def test_walking_timeout_cancels_and_preserves_failure_if_cleanup_fails(self):
+        active = {"navigation_id": "one", "route_source": "terrain", "status": "navigating", "active": True}
+        grid = {"ready_cell_ids": [initial_addamasartus.INITIAL_CELL, initial_addamasartus.DOOR_CELL],
+                "pending_count": 0, "queued_count": 0}
+        for after_cancel in ({"active": False}, {"active": True}, subprocess.TimeoutExpired("Inspector", 30)):
+            responses = [{"structuredContent": {"activators": [self.Door()]}}]
+            responses += [{"structuredContent": {"route_source": "terrain", "destination_walkable": True}}] * 3
+            responses += [{"structuredContent": active}, {"cancelled": True}]
+            logs = []
+            with (self.subTest(after_cancel=after_cancel),
+                  patch.object(initial_addamasartus, "Content", side_effect=responses) as call,
+                  patch.object(initial_addamasartus, "Player", return_value=self.Player()),
+                  patch.object(initial_addamasartus, "GridStatus", return_value=grid),
+                  patch.object(initial_addamasartus, "Navigation", side_effect=[active, active, after_cancel]),
+                  patch.object(initial_addamasartus.time, "monotonic", side_effect=[0, 0, 181])):
+                with self.assertRaisesRegex(RuntimeError, "^RuntimeError: Fixed terrain walking timed out"):
+                    initial_addamasartus.RunEntrance("test", 1, None, logs.append, "terrain")
+            cancel_calls = [call for call in call.call_args_list if call.args[4] == "mw-route-navigate"
+                            and call.args[5].get("action") == "cancel_navigation"]
+            self.assertEqual(len(cancel_calls), 1)
+            evidence = json.loads(logs[-1].removeprefix("[ADDAMASARTUS EVIDENCE] "))
+            self.assertEqual(evidence["cleanup_cancel"], {"cancelled": True})
+            self.assertEqual("cleanup_error" in evidence, after_cancel != {"active": False})
+            self.assertFalse(evidence["activation_submitted"])
+
+    def test_no_path_retains_fixed_target_and_diagnostics_without_navigation_or_activation(self):
+        door = self.Door()
+        grid = {"ready_cell_ids": [initial_addamasartus.INITIAL_CELL, initial_addamasartus.DOOR_CELL],
+                "pending_count": 0, "queued_count": 0, "last_search": {"expansions": 99, "elapsed_milliseconds": 20}}
+        calls = []
+
+        def Content(endpoint, timeout, invoke, log, tool, arguments, allow_error=False):
+            calls.append(tool)
+            if tool == "mw-reference-fetch":
+                return {"structuredContent": {"activators": [door]}}
+            return {"structuredContent": {"route_source": "terrain", "destination_walkable": False, "search_complete": True}}
+
+        logs = []
+        with (patch.object(initial_addamasartus, "Content", side_effect=Content),
+              patch.object(initial_addamasartus, "Player", return_value=self.Player()),
+              patch.object(initial_addamasartus, "GridStatus", return_value=grid),
+              patch.object(initial_addamasartus, "Navigation", return_value={"active": False})):
+            with self.assertRaisesRegex(RuntimeError, "no alternate target/provider"):
+                initial_addamasartus.RunEntrance("test", 1, None, logs.append, "terrain")
+        self.assertNotIn("mw-route-navigate", calls)
+        self.assertNotIn("mw-player-action", calls)
+        evidence = json.loads(logs[-1].removeprefix("[ADDAMASARTUS EVIDENCE] "))
+        self.assertEqual(evidence["target"]["source_cell_id"], initial_addamasartus.DOOR_CELL)
+        self.assertEqual(len(evidence["planning"]), 3)
+        self.assertEqual(evidence["planning"][0]["server_last_search"]["expansions"], 99)
+        self.assertFalse(evidence["activation_submitted"])
+
+
+class TerrainEntranceScenarioTests(unittest.TestCase):
+    fixtures = (terrain_draren_thiralas.FIXTURE, terrain_addamasartus.FIXTURE)
+
+    def Player(self, fixture):
+        return {"cell": {"id": "Seyda Neen", "isInterior": False, "gridX": -2, "gridY": -9},
+                "position": dict(fixture.initial_position)}
+
+    def Door(self, fixture):
+        return {"id": fixture.door_reference,
+                "cell": {"id": "Seyda Neen" if fixture.same_exterior_cell else "Bitter Coast Region",
+                         "isInterior": False, "gridX": fixture.door_grid[0], "gridY": fixture.door_grid[1]},
+                "position": dict(fixture.door_position),
+                "destination": {"cell": {"id": fixture.destination_cell, "isInterior": True},
+                                "marker": "tes3baseObject:DoorMarker"}}
+
+    def test_new_suites_use_independent_terrain0000_and_fixed_terrain_provider(self):
+        for module in (terrain_draren_thiralas, terrain_addamasartus):
+            with self.subTest(suite=module.SUITE.id), patch.object(module, "RunEntrance") as run:
+                self.assertEqual(module.SUITE.save_name, "terrain0000")
+                module.VerifyTerrainEntrance("test", 30, None, None, print)
+                run.assert_called_once_with("test", 30, None, print, "terrain", module.FIXTURE)
+        self.assertEqual(terrain_draren_thiralas.FIXTURE.destination_cell, "Seyda Neen, Draren Thiralas' House")
+        self.assertEqual(initial_addamasartus.INITIAL_FIXTURE.save_name, "initial0000")
+
+    def test_both_fixed_entrances_accept_string_or_object_markers(self):
+        for fixture in self.fixtures:
+            for marker in ("tes3baseObject:DoorMarker", {"id": "DoorMarker", "position": {"x": 1, "y": 2, "z": 3}}):
+                with self.subTest(destination=fixture.destination_cell, marker=marker):
+                    door = self.Door(fixture)
+                    door["destination"]["marker"] = marker
+                    target = initial_addamasartus.SelectEntrance([door], self.Player(fixture), fixture)
+                    self.assertEqual(target["reference_id"], fixture.door_reference)
+                    self.assertEqual(target["destination_cell"], fixture.destination_cell)
+                    self.assertEqual(target["target_marker"], marker)
+
+    def test_both_entrances_reject_missing_ambiguous_or_different_destination(self):
+        for fixture in self.fixtures:
+            wrong = self.Door(fixture)
+            wrong["destination"]["cell"]["id"] += " Annex"
+            for doors in ([], [wrong], [self.Door(fixture), self.Door(fixture)]):
+                with self.subTest(destination=fixture.destination_cell, doors=doors), self.assertRaisesRegex(RuntimeError, "exactly one"):
+                    initial_addamasartus.SelectEntrance(doors, self.Player(fixture), fixture)
+
+    def test_both_entrances_reject_changed_id_cell_or_xyz(self):
+        for fixture in self.fixtures:
+            for field in ("id", "cell", "x", "y", "z"):
+                door = self.Door(fixture)
+                if field == "id":
+                    door["id"] = "other_door"
+                elif field == "cell":
+                    door["cell"]["gridX"] += 1
+                else:
+                    door["position"][field] += 2
+                with self.subTest(destination=fixture.destination_cell, field=field), self.assertRaises(RuntimeError):
+                    initial_addamasartus.SelectEntrance([door], self.Player(fixture), fixture)
+
+    def test_both_entrances_reject_changed_start(self):
+        for fixture in self.fixtures:
+            for field in ("cell", "x", "z", "isInterior"):
+                player = self.Player(fixture)
+                if field == "cell":
+                    player["cell"]["gridX"] += 1
+                elif field == "isInterior":
+                    player["cell"]["isInterior"] = True
+                else:
+                    player["position"][field] += 9
+                with self.subTest(destination=fixture.destination_cell, field=field), self.assertRaisesRegex(RuntimeError, "terrain0000 fixture changed"):
+                    initial_addamasartus.SelectEntrance([self.Door(fixture)], player, fixture)
+
+    def test_same_cell_policy_accepts_no_crossing_and_rejects_outdoor_detour(self):
+        fixture = terrain_draren_thiralas.FIXTURE
+        initial = self.Player(fixture)
+        door = self.Door(fixture)
+        final = {"cell": door["cell"], "position": door["position"]}
+        target = initial_addamasartus.SelectEntrance([door], initial, fixture)
+        state = {"status": "completed", "active": False}
+        initial_addamasartus.RequireArrival([initial, final], state, target, fixture)
+        detour = deepcopy(initial)
+        detour["cell"]["gridX"] = -1
+        with self.assertRaisesRegex(RuntimeError, "same-cell arrival"):
+            initial_addamasartus.RequireArrival([initial, detour, final], state, target, fixture)
+        evidence = {"player_samples": [], "cell_transitions": []}
+        initial_addamasartus.RecordPlayerSample(evidence, initial, 0, fixture)
+        with self.assertRaisesRegex(RuntimeError, "permitted exterior"):
+            initial_addamasartus.RecordPlayerSample(evidence, detour, 0, fixture)
+        self.assertEqual(evidence["player_samples"][-1], detour)
+        self.assertEqual(len(evidence["cell_transitions"]), 1)
+
+    def test_cross_cell_policy_requires_physical_outdoor_samples_not_interior_or_seams(self):
+        fixture = terrain_addamasartus.FIXTURE
+        initial = self.Player(fixture)
+        door = self.Door(fixture)
+        final = {"cell": door["cell"], "position": door["position"]}
+        interior = {"cell": door["destination"]["cell"], "position": door["position"]}
+        target = initial_addamasartus.SelectEntrance([door], initial, fixture)
+        state = {"status": "completed", "active": False, "seam_edges": 100}
+        initial_addamasartus.RequireArrival([initial, final], state, target, fixture)
+        for samples in ([initial], [final], [initial, interior], [initial, interior, final]):
+            with self.subTest(samples=samples), self.assertRaisesRegex(RuntimeError, "physical exterior crossing"):
+                initial_addamasartus.RequireArrival(samples, state, target, fixture)
+
+    def test_both_activation_targets_require_exact_id_cell_destination_and_xyz(self):
+        for fixture in self.fixtures:
+            target = initial_addamasartus.SelectEntrance([self.Door(fixture)], self.Player(fixture), fixture)
+            initial_addamasartus.RequireTarget(self.Door(fixture), target)
+            for field in ("id", "cell", "destination", "x", "y", "z"):
+                observed = self.Door(fixture)
+                if field == "id":
+                    observed["id"] += "_other"
+                elif field == "cell":
+                    observed["cell"]["gridX"] += 1
+                elif field == "destination":
+                    observed["destination"]["cell"]["id"] += " Annex"
+                else:
+                    observed["position"][field] += 2
+                with self.subTest(destination=fixture.destination_cell, field=field), self.assertRaisesRegex(RuntimeError, "not the fixed"):
+                    initial_addamasartus.RequireTarget(observed, target)
+
+    def test_both_scenarios_plan_three_times_walk_and_explicitly_activate_once(self):
+        for fixture in self.fixtures:
+            initial = self.Player(fixture)
+            door = self.Door(fixture)
+            final = {"cell": door["cell"], "position": door["position"]}
+            interior = {"cell": door["destination"]["cell"], "position": {"x": 0, "y": 0, "z": 0}}
+            completed = {"navigation_id": "one", "route_source": "terrain", "status": "completed", "active": False}
+            responses = [{"structuredContent": {"activators": [door]}}]
+            responses += [{"structuredContent": {"route_source": "terrain", "destination_walkable": True}}] * 3
+            responses += [{"structuredContent": completed}, {"structuredContent": {"target_id": fixture.door_reference}},
+                          {"structuredContent": {"playerTarget": door}}, {"isError": False}]
+            grid = {"ready_cell_ids": [fixture.initial_cell, fixture.door_cell], "pending_count": 0, "queued_count": 0,
+                    "last_search": {"elapsed_milliseconds": 2, "expansions": 3}}
+            with (self.subTest(destination=fixture.destination_cell),
+                  patch.object(initial_addamasartus, "Content", side_effect=responses) as call,
+                  patch.object(initial_addamasartus, "Player", side_effect=[initial, initial, final, final, interior]),
+                  patch.object(initial_addamasartus, "GridStatus", return_value=grid),
+                  patch.object(initial_addamasartus, "Navigation", side_effect=[completed, {"active": False}])):
+                evidence = initial_addamasartus.RunEntrance("test", 1, None, print, "terrain", fixture)
+            self.assertTrue(evidence["door_transition_verified"])
+            self.assertEqual(evidence["fixture"], "terrain0000")
+            self.assertEqual(evidence["exterior_policy"], "same-cell" if fixture.same_exterior_cell else "cross-cell")
+            self.assertEqual(len(evidence["cell_transitions"]), 0 if fixture.same_exterior_cell else 1)
+            self.assertEqual(len(evidence["planning"]), 3)
+            self.assertEqual(evidence["planning_timings"]["server_last_search_elapsed_ms"]["median"], 2)
+            self.assertEqual(evidence["cleanup_navigation"], {"active": False})
+            self.assertEqual(sum(call.args[4] == "mw-player-action" for call in call.call_args_list), 1)
+
+    def test_both_named_activations_reject_wrong_interior_id_even_with_matching_name(self):
+        for fixture in self.fixtures:
+            door = self.Door(fixture)
+            target = initial_addamasartus.SelectEntrance([door], self.Player(fixture), fixture)
+            responses = [{"structuredContent": {"target_id": fixture.door_reference}},
+                         {"structuredContent": {"playerTarget": door}}, {"isError": False}]
+            interior = {"cell": {"id": "Other Interior", "name": fixture.destination_cell, "isInterior": True}}
+            evidence = {}
+            with (self.subTest(destination=fixture.destination_cell),
+                  patch.object(initial_addamasartus, "Content", side_effect=responses) as call,
+                  patch.object(initial_addamasartus, "Player", return_value=interior)):
+                with self.assertRaisesRegex(RuntimeError, "different interior"):
+                    initial_addamasartus.ActivateEntrance("test", 1, None, print, target, evidence)
+            self.assertEqual(evidence["after_activation"], interior)
+            self.assertNotIn("door_transition_verified", evidence)
+            self.assertEqual(sum(call.args[4] == "mw-player-action" for call in call.call_args_list), 1)
 
 
 if __name__ == "__main__":

@@ -76,6 +76,21 @@ function this.Test()
 
     unitwind:start("morrowind-mcp.navigation.pathfinding")
 
+    unitwind:test("Pathgrid A-Star shares a bounded request budget", function()
+        local first, second = Node(0, 0, 0), Node(100, 0, 0)
+        first.connectedNodes = { second }
+        local graph, cell = pathfinding.new(), Cell("budget", 0, 0, { first, second })
+        graph:UpdateCell(cell)
+        local budget = require("morrowind-mcp.navigation.search_budget").new({ maxExpansions = 1 }, function() return 0 end)
+        local start, goal = { cell = cell, position = first.position }, { cell = cell, position = second.position }
+        local path, reason = graph:FindPath(start, goal, { walkOnly = true, budget = budget })
+        unitwind:expect(path).toBe(nil)
+        unitwind:expect(reason).toBe("search_limit")
+        path, reason = graph:FindPath(start, goal, { budget = budget })
+        unitwind:expect(reason).toBe("search_limit")
+        unitwind:expect(budget.expansions).toBe(1)
+    end)
+
     unitwind:test("UpdateCell snapshots an undirected pathgrid without retaining positions", function()
         local first, second = Node(10, 20, 30), Node(110, 20, 30)
         first.connectedNodes = { second }
@@ -298,6 +313,21 @@ function this.Test()
         unitwind:expect(graph:FindPath({ cell = source, position = { x = 0, y = 0, z = 0 } }, { cell = destination, position = { x = 10100, y = 0, z = 0 } }).cost).toBe(200)
     end)
 
+    unitwind:test("Exterior door observations do not require a pathgrid", function()
+        local source = Cell("no-pathgrid", -1, 0, {}, false)
+        local target = Cell("no-pathgrid-target", 2, 0, {}, false)
+        source.pathGrid, target.pathGrid = nil, nil
+        source.references = { Door({ x = -4096, y = 4096, z = 10 }, target,
+            { x = 20000, y = 4096, z = 10 }, "terrain-only-door") }
+        local graph = pathfinding.new()
+        graph:UpdateCell(source)
+        local observed = graph.travelDestinationsByCellId[CellKey(source)][1]
+        unitwind:expect(observed.referenceId).toBe("terrain-only-door")
+        unitwind:expect(observed.sourceIsInterior).toBe(false)
+        unitwind:expect(observed.destinationIsInterior).toBe(false)
+        unitwind:expect(table.size(graph.nodes)).toBe(0)
+    end)
+
     unitwind:test("Invalid door references are skipped during travel destination collection", function()
         local cell = Cell("invalid-door", 0, 0, { Node(0, 0, 0) })
         cell.references = { InvalidDoor() }
@@ -416,6 +446,84 @@ function this.Test()
         unitwind:expect(nodes[1].destinations[1].targetRelation).toBe("known_route")
         unitwind:expect(nodes[2].destinations[1].targetRelation).toBe("no_known_route")
         unitwind:expect(nodes[3].destinations[1].targetRelation).toBe("unknown")
+    end)
+
+    unitwind:test("Discovery selects zero, one or shared searches without multiplying the budget", function()
+        local first, middle, goal = Node(0, 0, 0), Node(100, 0, 0), Node(200, 0, 0)
+        first.connectedNodes, middle.connectedNodes = { middle }, { goal }
+        local source = Cell("batch", 0, 0, { first, middle, goal })
+        local target = Cell("target", 0, 0, { Node(1000, 0, 0) })
+        local graph = pathfinding.new()
+        graph:UpdateCell(source)
+        local calls = 0
+        local original = graph.FindPathBetweenNodes
+        unitwind:mock(graph, "FindPathBetweenNodes", function(self, ...)
+            calls = calls + 1
+            return original(self, ...)
+        end)
+        graph:FindReachableTravelNodes({ cell = source, position = first.position })
+        unitwind:expect(calls).toBe(0)
+        source.references = { Door(middle.position, target, { x = 1000, y = 0, z = 0 }, "first") }
+        graph:UpdateCell(source)
+        graph:FindReachableTravelNodes({ cell = source, position = first.position })
+        unitwind:expect(calls).toBe(1)
+        source.references[2] = Door(goal.position, target, { x = 1000, y = 0, z = 0 }, "second")
+        graph:UpdateCell(source)
+        local budget = require("morrowind-mcp.navigation.search_budget").new({ maxExpansions = 2 }, function() return 0 end)
+        local nodes, metadata = graph:FindReachableTravelNodes({ cell = source, position = first.position }, nil, { budget = budget })
+        unitwind:expect(calls).toBe(1)
+        unitwind:expect(#nodes).toBe(1)
+        unitwind:expect(nodes[1].walkDistance).toBe(100)
+        unitwind:expect(nodes[1].routeNodeCount).toBe(2)
+        unitwind:expect(metadata.complete).toBe(false)
+        unitwind:expect(metadata.reason).toBe("search_limit")
+    end)
+
+    unitwind:test("Shared candidate trees preserve weighted routes and geometric distance", function()
+        local first, short, detour, door = Node(0, 0, 0), Node(50, 0, 0), Node(50, 100, 0), Node(100, 0, 0)
+        first.connectedNodes, short.connectedNodes, detour.connectedNodes = { short, detour }, { door }, { door }
+        local source = Cell("weighted", 0, 0, { first, short, detour, door })
+        local target = Cell("target", 0, 0, { Node(1000, 0, 0) })
+        source.references = { Door(door.position, target, { x = 1000, y = 0, z = 0 }, "door"),
+            Door(detour.position, target, { x = 1000, y = 0, z = 0 }, "detour-door") }
+        local graph = pathfinding.new()
+        graph:UpdateCell(source)
+        local ids = graph.nodeIdsByCellId[CellKey(source)]
+        graph:SetEdgeSurface(graph.edgeIdByNeighborId[ids[1]][ids[2]], pathfinding.edgeSurface.water)
+        local nodes = graph:FindReachableTravelNodes({ cell = source, position = first.position }, nil, { waterWeight = 10 })
+        local expected = 2 * math.sqrt(50 ^ 2 + 100 ^ 2)
+        unitwind:expect(nodes[2].referenceId).toBe("door")
+        unitwind:expect(math.abs(nodes[2].walkDistance - expected) < 0.000001).toBe(true)
+        unitwind:expect(nodes[2].routeNodeCount).toBe(3)
+    end)
+
+    unitwind:test("Limited reverse discovery leaves unresolved relations unknown", function()
+        local first, near, far = Node(0, 0, 0), Node(100, 0, 0), Node(200, 0, 0)
+        first.connectedNodes = { near, far }
+        local source = Cell("relations", 0, 0, { first, near, far })
+        local marker, target = Node(1000, 0, 0), Node(1100, 0, 0)
+        marker.connectedNodes = { target }
+        local destination = Cell("relations-target", 0, 0, { marker, target })
+        source.references = { Door(near.position, destination, marker.position, "near"),
+            Door(far.position, destination, marker.position, "far") }
+        local graph = pathfinding.new()
+        graph:UpdateCell(source); graph:UpdateCell(destination)
+        local budget = require("morrowind-mcp.navigation.search_budget").new({ maxExpansions = 3 }, function() return 0 end)
+        local nodes, metadata = graph:FindReachableTravelNodes({ cell = source, position = first.position },
+            { cell = destination, position = target.position }, { budget = budget })
+        unitwind:expect(#nodes).toBe(2)
+        unitwind:expect(metadata.complete).toBe(false)
+        unitwind:expect(metadata.reason).toBe("search_limit")
+        unitwind:expect(nodes[1].destinations[1].targetRelation).toBe("unknown")
+        unitwind:expect(nodes[2].destinations[1].targetRelation).toBe("unknown")
+        local ids = graph.nodeIdsByCellId[CellKey(destination)]
+        graph:ConnectDirected(ids[1], ids[2], pathfinding.edgeKind.walk, 100, 0)
+        local reached = graph:WalkTree(graph.nodes[ids[2]], { [ids[1]] = true }, {},
+            require("morrowind-mcp.navigation.search_budget").new(nil, function() return 0 end), true)
+        unitwind:expect(reached[ids[1]] ~= nil).toBe(true)
+        reached = graph:WalkTree(graph.nodes[ids[1]], { [ids[2]] = true }, {},
+            require("morrowind-mcp.navigation.search_budget").new(nil, function() return 0 end), true)
+        unitwind:expect(reached[ids[2]]).toBe(nil)
     end)
 
     unitwind:test("OnLoaded refreshes the player cell without a pending poll", function()

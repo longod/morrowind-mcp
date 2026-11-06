@@ -35,6 +35,19 @@ function this.ResolveOptionalId(cellId, fallbackCell)
     return tes3.getCell({ id = cellId })
 end
 
+--- Share route locator resolution without changing pathgrid's logical-name behavior.
+--- A terrain cache query can remain coordinate-only when the native exterior lookup has no cell.
+---@return MCP.PathfindingLocator?
+function this.ResolveRouteLocator(cellId, position, fallbackCell, routeSource)
+    local explicit = cellId ~= nil and not cellId:match("^%s*$")
+    if routeSource == "terrain" and not explicit then
+        return { cell = tes3.getCell({ position = position }), position = position }
+    end
+    local cell = this.ResolveOptionalId(cellId, fallbackCell)
+    if not cell then return nil end
+    return { cell = cell, position = position }
+end
+
 --- Select the player's exterior cell and loaded neighbours near its grid boundaries.
 --- Interior cells always return only the current cell. Active cells limit exterior results to loaded cells.
 ---@param currentCell tes3cell?

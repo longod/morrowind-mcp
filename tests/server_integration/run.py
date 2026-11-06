@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 import uuid
 from datetime import UTC, datetime
@@ -17,7 +18,7 @@ from mwmcp_test_support.inspector import InspectorError, InvokeInspector
 from mwmcp_test_support.lifecycle import FileUri, GetConfiguration, LifecycleError, PrepareMorrowindInput, RemoveTestContext, SetTestContext, StartServer, StopServer, WaitForServer
 from mwmcp_test_support.assertions import EvaluateAssertions
 from case_api import CaseDefinitionError
-from runner import CaseExecutionError, CopyMwseLog, ExecuteSuite, GenerateSummary, IntegrationError, ListSaveNames, ReadinessFailed, ReadinessTimeout, WaitForReady, WriteJson
+from runner import CaseExecutionError, CopyMwseLog, ExecuteSuite, GenerateSummary, IntegrationError, ListSaveNames, ReadinessFailed, ReadinessTimeout, ScreenshotArtifacts, WaitForReady, WriteJson
 from suite_loader import LoadCases, LoadSuites
 
 
@@ -93,6 +94,8 @@ def Main() -> int:
     run_id = str(uuid.uuid4())
     status_path = Path(configuration["Paths"]["modDataDir"]) / "tests" / "server-integration-status.json"
     result = {"suite": suite.id, "save_name": suite.save_name, "run_id": run_id, "state": "failed", "cases": []}
+    screenshots = ScreenshotArtifacts(configuration, output_dir, timestamp, run_id, arguments.case_timeout, InvokeInspector)
+    result["screenshots"] = screenshots.records
     started = False
     inspector_log.parent.mkdir(parents=True, exist_ok=True)
 
@@ -108,16 +111,23 @@ def Main() -> int:
         started = True
         connection = configuration["Connection"]
         WaitForServer(connection["host"], int(connection["port"]), arguments.readiness_timeout)
+        screenshots.connected = True
         result["ready"] = WaitForReady(status_path, run_id, arguments.readiness_timeout)
         if arguments.no_foreground:
+            result["input_preparation"] = {"state": "skipped"}
             Log("[INFO] Skipping Morrowind input preparation (--no-foreground).")
         else:
-            PrepareMorrowindInput(repo_root)
+            result["input_preparation"] = {"state": "failed"}
+            try:
+                result["input_preparation"] = PrepareMorrowindInput(repo_root)
+            except LifecycleError as error:
+                result["input_preparation"]["error"] = str(error)
+                raise
         result["cases"] = ExecuteSuite(connection["url"], suite, cases, arguments.case_timeout,
-                                       InvokeInspector, _EvaluateAssertions, Log)
+                                       InvokeInspector, _EvaluateAssertions, Log, on_failure=screenshots.Capture)
         result["state"] = "passed"
         return 0
-    except (InspectorError, LifecycleError, IntegrationError, RuntimeError) as error:
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as error:
         if isinstance(error, CaseExecutionError):
             result["cases"] = error.records
         elif isinstance(error, ReadinessTimeout):
@@ -128,15 +138,20 @@ def Main() -> int:
             Log(f"[FAILED] {error}")
         else:
             Log(f"[FAILED] {error}")
+        if not isinstance(error, CaseExecutionError):
+            screenshots.Capture("failure")
         result["error"] = str(error)
         return 1
     finally:
+        screenshots.Capture("final")
+        screenshots.WaitForFiles()
         if started and not arguments.no_stop:
             StopServer(repo_root)
         if arguments.no_stop:
             result["mwse_log"] = {"state": "live-not-copied"}
         else:
             result["mwse_log"] = CopyMwseLog(configuration, mwse_path)
+        screenshots.Copy()
         WriteJson(result_path, result)
         summary = GenerateSummary(repo_root, timestamp)
         if not summary["available"]:

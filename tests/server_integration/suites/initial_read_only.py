@@ -2,6 +2,7 @@
 
 from case_api import Run, Scenario, Suite
 from cases.reference_observation import ObserveNpcBounds, VerifyMemoryObserver, VerifyReferenceDiscovery
+from suites.terrain_navigate import VerifyTerrainReadiness
 
 
 SUITE = Suite(
@@ -15,6 +16,7 @@ SUITE = Suite(
         Run("reference-fetch-minimal"),
         Run("reference-fetch-standard"),
         Run("route-fetch"),
+        Scenario("terrain-route-readiness", VerifyTerrainReadiness),
         Scenario("reference-discovery-contract", VerifyReferenceDiscovery),
         Scenario("npc-bounds-snapshots", ObserveNpcBounds),
         Scenario("selective-memory-observer", VerifyMemoryObserver),

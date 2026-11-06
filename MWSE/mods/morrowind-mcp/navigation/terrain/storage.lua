@@ -7,6 +7,8 @@ local this = {}
 ---@field heights number[]
 ---@field flags integer[]
 ---@field blockedDirections integer[]
+---@field GetBlockedDirections fun(self: MCP.TerrainGridStorage, index: integer): integer
+---@field SetDirectionBlocked fun(self: MCP.TerrainGridStorage, index: integer, mask: integer, blocked: boolean)
 
 --- Allocate zero-initialized flat arrays for one grid so storage can later be replaced independently of traversal logic.
 ---@param count integer
@@ -48,6 +50,12 @@ end
 ---@return integer
 function this:GetFlags(index)
     return self.flags[index]
+end
+
+---@param index integer
+---@return integer
+function this:GetBlockedDirections(index)
+    return self.blockedDirections[index]
 end
 
 --- Test one directional edge bit learned from obstacle validation.

@@ -21,7 +21,7 @@ local exteriorCellSize = cellutil.exteriorCellSize
 ---@field triangleStorageMode "aos"|"soa"? Completed triangle representation; omitted uses the production SoA default.
 ---@field samplerMode "heightfield"|"mesh"? Terrain source implementation; omitted uses the production heightfield default.
 ---@field maxSlopeDegrees number? Steepest accepted walking slope.
----@field maxClimb number? Maximum accepted vertical step.
+---@field maxClimb number? Reserved compatibility metadata passed to the grid, not a LAND rise cap.
 ---@field samplerFactory (fun(cell: tes3cell, bucketSize: number?, triangleStorageMode: "aos"|"soa"?, samplerMode: "heightfield"|"mesh"?): MCP.TerrainSampler?, string?)? Injectable terrain source factory.
 ---@field clock (fun(): number)? Injectable monotonic clock used by tests.
 

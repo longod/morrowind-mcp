@@ -3,6 +3,10 @@ local this = {}
 ---@return MCP.UnitWindResult
 function this.Test()
     local unitwind = require("unitwind").new({ enabled = true, highlight = false })
+    unitwind.afterEach = function(self)
+        self:clearSpies()
+        self:clearMocks()
+    end
     local visualizerModule = require("morrowind-mcp.navigation.visualizer")
 
     unitwind:start("morrowind-mcp.navigation.visualizer")
@@ -55,6 +59,34 @@ function this.Test()
         unitwind:expect(affectedCellIds.source).toBe(true)
         unitwind:expect(affectedCellIds.neighbor).toBe(true)
         unitwind:expect(table.size(affectedCellIds)).toBe(2)
+    end)
+
+    unitwind:test("Resident inactive terrain is never sent to the mesh builder", function()
+        local active, inactive = {}, {}
+        local terrain = { grids = { active = active, inactive = inactive }, activeCellIds = { active = true } }
+        local graph = { edges = {}, nodes = {} }
+        local options = { graphEnabled = false }
+        ---@cast options MCP.NavigationVisualizerOptions
+        local visualizer = visualizerModule.new(graph, terrain, options)
+        local root = { update = function() end, detachAllChildren = function() end, detachChild = function() end }
+        unitwind:mock(visualizer, "root", root)
+        unitwind:mock(visualizer, "parent", root)
+        unitwind:mock(visualizer, "terrainRoot", root)
+        unitwind:mock(visualizer, "vertexColor", {})
+        unitwind:mock(visualizer, "stencil", {})
+        unitwind:mock(visualizer, "zBuffer", { setFlag = function() end })
+        local meshes = 0
+        unitwind:mock(require("morrowind-mcp.navigation.visualization_mesh"), "BuildWalkableGridRibbonBatch", function(grid)
+            unitwind:expect(grid).toBe(active)
+            meshes = meshes + 1
+            return { vertices = {}, triangles = {} }
+        end)
+        visualizer:Refresh()
+        unitwind:expect(meshes).toBe(1)
+        terrain.activeCellIds.active = nil
+        visualizer:RequestRefresh("terrain", "active")
+        visualizer:Refresh()
+        unitwind:expect(meshes).toBe(1)
     end)
 
     local testsPassed, testsFailed = unitwind.testsPassed, unitwind.testsFailed

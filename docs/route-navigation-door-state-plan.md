@@ -1,5 +1,7 @@
 # Route Navigation and Door State Plan
 
+The body below is the historical plan. The current implemented additions are recorded in the final section.
+
 ## Purpose
 
 This document records the original implementation plan for the two failures found during NEW GAME progression exploration:
@@ -133,3 +135,13 @@ Acceptance check: public feature documentation uses the new tool name and has no
 5. Run the server test catalog and direct reachable-route scenario to verify the renamed tool and actual route movement.
 
 Expected evidence includes retained test summaries and runtime logs. Expected-error and skip cases already classified by test policy are reported separately from unexpected integration failures.
+
+## Current Multi-Cell Behavior and Follow-Up
+
+Both route providers now use one request-local search budget across walking, full-route classification and batched door discovery. Provisional defaults are 100,000 expansions and 50 ms, with a clock check every 128 operations; numerical tuning remains private. Ordinary pathgrid A* remains point-to-point. Multiple door candidates share a walk-only shortest-path tree, and target relations use reverse walk-only reachability rather than reconstructing a path per door. Zero and single pathgrid candidates retain their no-traversal and point-to-point strategies.
+
+`route_source=terrain` now selects completed neighboring exterior grids and terrain-based exterior-to-exterior door candidates independently of pathgrid coverage. Optional inactive retention defaults OFF. Walking remains preferred, doors remain explicit client actions, and interiors are not fused into terrain. See [Terrain Grid Specification](terrain-grid.md) for identity, seam, readiness, lifecycle and storage contracts.
+
+`search_limit` means unresolved, never proven unreachable, and never starts movement. Discovery exposes `search_complete=false`; unknown `destination_walkable` is omitted, and unresolved `target_relation` stays `unknown`. Pending terrain also remains unresolved. A proven `requires_travel_activation` classification survives incomplete candidate discovery with `search_complete=false`; navigation ID/source and the failure remain available in retained state.
+
+Door snapshots update through the existing active-cell observation path. They do not prove that a lock, current opening state or script permits activation. Retained terrain and learned exclusions are not refreshed on reactivation in this task. Disk caching/eviction, load-order invalidation, dynamic freshness, asynchronous/hierarchical search, FFI storage and interior fusion remain [follow-up proposals](terrain-navigation-proposals.md), not current capabilities or acceptance claims.

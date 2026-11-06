@@ -6,12 +6,14 @@
 | --- | --- | --- |
 | `unit_test` | `unitwind_<timestamp>.log` | `mwse_<timestamp>.log` |
 | `server_test` | `inspector_<timestamp>.log` | `mwse_<timestamp>.log` |
-| `server_integration` | `inspector_<timestamp>.log` | `mwse_<timestamp>.log`, `result_<timestamp>.json` |
+| `server_integration` | `inspector_<timestamp>.log` | `mwse_<timestamp>.log`, `result_<timestamp>.json`, `screenshot_<timestamp>_<kind>_<ordinal>.jpg` or `.png` |
 | `sse_test` | `sse_<timestamp>.log` | `mwse_<timestamp>.log` |
 | `completion_test` | `completion_<timestamp>.log` | `mwse_<timestamp>.log` |
 | `terrain_benchmark` | `result_<timestamp>.json` | `inspector_<timestamp>.log`, `mwse_<timestamp>.log` |
 
 Artifacts sharing one timestamp describe one run. `mwse_<timestamp>.log` is a raw copy of the log from that Morrowind execution; summary generation never modifies it. Game progression uses its separate `run.json` and `MWSE.log` contract.
+
+Integration screenshot evidence comes from `result.screenshots`, including missing/capture-failed/copy-failed/unavailable entries. Each summary image entry retains its capture kind, case ID, path, state, error and file existence; it does not affect case counts or primary status. See [capture timing](server-integration-testing.md) for failure/final requests, bounded completion waiting and copying after shutdown.
 
 Test runners suppress the full JSON that the summarizer emits to stdout. They report only the saved summary path; read that file for the verdict and evidence. If summary generation does not create its expected file, the runner reports a warning and no summary is available to read.
 

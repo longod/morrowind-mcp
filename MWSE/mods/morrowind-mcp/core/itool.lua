@@ -13,8 +13,8 @@ local this = {}
 ---@field CancelPlayerNavigation fun(): boolean
 ---@field HasActivePlayerNavigation fun(): boolean
 ---@field GetPlayerNavigationState fun(): table
----@field IsDestinationWalkable fun(start: MCP.PathfindingLocator, destination: MCP.PathfindingLocator, routeSource: MCP.RouteSource?): boolean
----@field FindReachableTravelNodes fun(start: MCP.PathfindingLocator, destination: MCP.PathfindingLocator?): MCP.PathfindingTravelNode[]
+---@field IsDestinationWalkable fun(start: MCP.PathfindingLocator, destination: MCP.PathfindingLocator, routeSource: MCP.RouteSource?): boolean?, MCP.SearchMetadata?
+---@field FindReachableTravelNodes fun(start: MCP.PathfindingLocator, destination: MCP.PathfindingLocator?, routeSource: MCP.RouteSource?): MCP.PathfindingTravelNode[], MCP.SearchMetadata?
 
 ---@param params table?
 ---@return MCP.ITool

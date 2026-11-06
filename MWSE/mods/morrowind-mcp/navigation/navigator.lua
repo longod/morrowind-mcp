@@ -1,4 +1,5 @@
 local playerController = require("morrowind-mcp.util.player_controller")
+local budgets = require("morrowind-mcp.navigation.search_budget")
 
 -- Keep the player near pathgrid turns before advancing to the next route segment.
 -- player boudning box is roughly 59x57.
@@ -27,6 +28,7 @@ local stuckMovementDistance = 16
 ---@field routeSource MCP.RouteSource
 
 ---@class MCP.NavigatorStartFailure
+---@field searchComplete boolean?
 ---@field navigationId string?
 ---@field reason "requires_travel_activation"|MCP.TerrainPathFailureReason
 ---@field travelNodes MCP.PathfindingTravelNode[]
@@ -186,7 +188,7 @@ end
 ---@return string?
 ---@return MCP.NavigatorStartResult?
 ---@return MCP.NavigatorStartFailure?
-function this:Start(destination, routeSource)
+function this:Start(destination, routeSource, budget)
     self:Cancel("replaced by a new navigation request")
     self.terminalState = nil
     self.routeSource = routeSource or "pathgrid"
@@ -196,48 +198,72 @@ function this:Start(destination, routeSource)
     end
 
     local start = { cell = player.cell, position = player.position }
+    local provider = self.routeSource == "terrain" and self.terrainGridManager or self.pathfinding
+    local tuning = provider and (provider.parameters or provider) or {}
+    budget = budget or budgets.new(tuning.searchLimits, tuning.clock)
+    local function Reject(reason, nodes, metadata)
+        local complete = reason ~= "search_limit" and reason ~= "terrain_pending"
+            and (not metadata or metadata.complete ~= false)
+        local message = string.format("Navigation did not start: %s. See travel_nodes or call mw-route-fetch; travel activation remains explicit.", reason)
+        self.terminalState = { status = "failed", active = false, route_source = self.routeSource,
+            reason = reason, message = message, search_complete = complete }
+        return false, message, nil, { reason = reason, travelNodes = nodes or {}, routeSource = self.routeSource,
+            searchComplete = complete }
+    end
     if self.routeSource == "terrain" then
         local _, path, reason
         if self.terrainGridManager then
-            _, path, reason = self.terrainGridManager:FindPath(start, destination, { validateObstacles = false })
+            _, path, reason = self.terrainGridManager:FindPath(start, destination, { validateObstacles = false, budget = budget })
         end
         if not path or table.size(path.positions) == 0 then
             reason = reason or "terrain_unavailable"
-            return false, string.format("Experimental terrain navigation could not start: %s.", reason), nil,
-                { reason = reason, travelNodes = {}, routeSource = "terrain" }
+            if reason == "search_limit" then return Reject(reason) end
+            if self.terrainGridManager and reason == "no_path" then
+                local _, fullPath, fullReason = self.terrainGridManager:FindPath(start, destination,
+                    { validateObstacles = false, walkOnly = false, budget = budget })
+                reason = fullPath and "requires_travel_activation" or (fullReason or reason)
+            end
+            local nodes, metadata = {}, nil
+            if self.terrainGridManager and reason ~= "terrain_unsupported" then
+                nodes, metadata = self.terrainGridManager:FindReachableTravelNodes(start, destination, { budget = budget })
+            end
+            return Reject(reason, nodes, metadata)
         end
         local count = table.size(path.positions)
         local waypoints = table.new(count + 1, 0)
         for index, position in ipairs(path.positions) do
-            waypoints[index] = { position = CopyPosition(position) }
+            if not budget:Work() then return Reject("search_limit") end
+            local previous = waypoints[#waypoints]
+            if previous and path.transitions and path.transitions[index] == "seam" then
+                previous.position = CopyPosition(position)
+            elseif not previous or previous.position.x ~= position.x or previous.position.y ~= position.y
+                or previous.position.z ~= position.z then
+                waypoints[#waypoints + 1] = { position = CopyPosition(position) }
+            end
         end
-        local last = path.positions[count]
+        count = #waypoints
+        local last = waypoints[count].position
         local target = destination.position
         if target and (last.x ~= target.x or last.y ~= target.y or last.z ~= target.z) then
             table.insert(waypoints, { position = CopyPosition(target) })
         end
         return self:StartRoute(waypoints, count)
     end
-    local path = self.pathfinding:FindPath(start, destination, { walkOnly = true })
+    local path, reason = self.pathfinding:FindPath(start, destination, { walkOnly = true, budget = budget })
     if not path then
-        local fullPath = self.pathfinding:FindPath(start, destination)
-        local reason = fullPath and "requires_travel_activation" or "no_path"
-        local travelNodes = self.pathfinding.FindReachableTravelNodes and
-            self.pathfinding:FindReachableTravelNodes(start, destination) or {}
-        if reason == "requires_travel_activation" then
-            self.logger:warn("Navigation start rejected: requested route requires travel activation")
-            return false,
-                "No walk-only route reaches the requested destination from the current position; the known route passes through a travel transition. Navigation remains available for other destinations. See travel_nodes or call mw-route-fetch.",
-                nil, { reason = reason, travelNodes = travelNodes }
+        if reason == "search_limit" then return Reject(reason) end
+        local fullPath, fullReason = self.pathfinding:FindPath(start, destination, { budget = budget })
+        reason = fullPath and "requires_travel_activation" or (fullReason or "no_path")
+        local travelNodes, metadata = {}, nil
+        if self.pathfinding.FindReachableTravelNodes then
+            travelNodes, metadata = self.pathfinding:FindReachableTravelNodes(start, destination, { budget = budget })
         end
-        self.logger:warn("Navigation start rejected: no known path from player position to destination")
-        return false,
-            "No known route reaches the requested destination from the current position. Navigation remains available for other destinations. See travel_nodes or call mw-route-fetch.",
-            nil, { reason = reason, travelNodes = travelNodes }
+        return Reject(reason, travelNodes, metadata)
     end
 
     local waypoints = table.new(table.size(path.nodeIds) + 1, 0)
     for index, nodeId in ipairs(path.nodeIds) do
+        if not budget:Work() then return Reject("search_limit") end
         local node = self.pathfinding.nodes[nodeId]
         local edge = index > 1 and self.pathfinding.edges[path.edgeIds[index - 1]] or nil
         if node then

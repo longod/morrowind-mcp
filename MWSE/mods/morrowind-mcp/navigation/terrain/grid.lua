@@ -1,4 +1,5 @@
 local storageModule = require("morrowind-mcp.navigation.terrain.storage")
+local search = require("morrowind-mcp.navigation.terrain.search")
 
 local this = {}
 
@@ -35,7 +36,7 @@ local directions = {
 ---@field width integer Number of sample columns.
 ---@field height integer Number of sample rows.
 ---@field maxSlopeDegrees number? Optional walking slope limit.
----@field maxClimb number? Optional vertical step limit.
+---@field maxClimb number? Reserved compatibility metadata; not applied to continuous LAND samples.
 ---@field waterLevel number? Cell water surface, when present.
 ---@field storage MCP.TerrainGridStorage? Optional injected storage backend.
 
@@ -47,6 +48,8 @@ local directions = {
 ---@field indices integer[] Ordered flat sample indices from start to destination.
 ---@field positions MCP.PathfindingPosition[] Copied world-space positions matching `indices`.
 ---@field cost number Accumulated horizontal and elevation cost.
+---@field cellIds MCP.CellIdentityKey[]? Cell ownership for each sample, including boundary duplicates.
+---@field transitions string[]? Incoming walk, seam or travel transition for each sample.
 
 ---@class MCP.TerrainGrid
 ---@field cellId MCP.CellIdentityKey
@@ -60,7 +63,7 @@ local directions = {
 ---@field maxSlopeDegrees number
 ---@field maxSlopeRadians number
 ---@field maxSlopeNormalZSquared number Squared upward unit-normal threshold for walkability.
----@field maxClimb number
+---@field maxClimb number Reserved compatibility metadata; not an active traversal constraint.
 ---@field waterLevel number?
 ---@field storage MCP.TerrainGridStorage
 ---@field Index fun(self: MCP.TerrainGrid, column: integer, row: integer): integer?
@@ -69,12 +72,13 @@ local directions = {
 ---@field SetSample fun(self: MCP.TerrainGrid, column: integer, row: integer, height: number, normalZSquared: number)
 ---@field SetUnavailable fun(self: MCP.TerrainGrid, column: integer, row: integer)
 ---@field IsWalkable fun(self: MCP.TerrainGrid, index: integer?): boolean
+---@field SampleClassification fun(self: MCP.TerrainGrid, index: integer?): string
 ---@field GetNeighborIndex fun(self: MCP.TerrainGrid, fromIndex: integer, direction: MCP.TerrainGridDirection): integer?
----@field CanTraverse fun(self: MCP.TerrainGrid, fromIndex: integer, direction: MCP.TerrainGridDirection): boolean
+---@field CanTraverse fun(self: MCP.TerrainGrid, fromIndex: integer, direction: MCP.TerrainGridDirection, explain: boolean?): boolean, string?
 ---@field SetEdgeBlocked fun(self: MCP.TerrainGrid, fromIndex: integer, toIndex: integer, blocked: boolean): boolean
----@field FindNearestWalkable fun(self: MCP.TerrainGrid, position: MCP.PathfindingPosition|tes3vector3): integer?
+---@field FindNearestWalkable fun(self: MCP.TerrainGrid, position: MCP.PathfindingPosition|tes3vector3, budget: MCP.SearchBudget?): integer?
 ---@field Heuristic fun(self: MCP.TerrainGrid, first: integer, second: integer): number
----@field FindPath fun(self: MCP.TerrainGrid, start: MCP.PathfindingPosition|tes3vector3, destination: MCP.PathfindingPosition|tes3vector3): MCP.TerrainGridPath?
+---@field FindPath fun(self: MCP.TerrainGrid, start: MCP.PathfindingPosition|tes3vector3, destination: MCP.PathfindingPosition|tes3vector3, options: table?): MCP.TerrainGridPath?, string?
 ---@field InterpolateHeight fun(self: MCP.TerrainGrid, x: number, y: number): number?
 ---@field Release fun(self: MCP.TerrainGrid)
 
@@ -173,6 +177,20 @@ function this:IsWalkable(index)
     return index ~= nil and bit.band(self.storage:GetFlags(index), walkableFlag) ~= 0
 end
 
+--- Explain the stored classification without retaining normals or changing walking policy.
+---@param index integer?
+---@return string
+function this:SampleClassification(index)
+    if not index or not self.storage or index < 1 or index > self.width * self.height then
+        return "unavailable"
+    end
+    local flags = self.storage:GetFlags(index)
+    if bit.band(flags, sampledFlag) == 0 then return "unsampled" end
+    if bit.band(flags, waterFlag) ~= 0 then return "water" end
+    if bit.band(flags, walkableFlag) == 0 then return "normal_slope" end
+    return "walkable"
+end
+
 --- Resolve one of the eight fixed neighbor directions within this grid.
 ---@param fromIndex integer
 ---@param direction MCP.TerrainGridDirection
@@ -182,24 +200,26 @@ function this:GetNeighborIndex(fromIndex, direction)
     return self:Index(column + direction.dx, row + direction.dy)
 end
 
---- Check classification, learned blockage, climb/slope limits, and diagonal corner clearance for one edge.
+--- Check classification, learned blockage, edge slope, and diagonal corner clearance on continuous LAND.
+--- Endpoint height differences do not identify discrete steps and have no fixed rise cap.
 ---@param fromIndex integer
 ---@param direction MCP.TerrainGridDirection
+---@param explain boolean? Request classification details only during deferred inspection.
 ---@return boolean
-function this:CanTraverse(fromIndex, direction)
+---@return string? rejection First failing predicate; absent for accepted edges.
+function this:CanTraverse(fromIndex, direction, explain)
     local toIndex = self:GetNeighborIndex(fromIndex, direction)
     if not self:IsWalkable(fromIndex) or not self:IsWalkable(toIndex) then
-        return false
+        return false, explain and self:SampleClassification(not self:IsWalkable(fromIndex) and fromIndex or toIndex) or nil
     end
     if self.storage:IsDirectionBlocked(fromIndex, direction.mask) then
-        return false
+        return false, explain and "learned_blocked" or nil
     end
 
     local heightDifference = math.abs(self.storage:GetHeight(toIndex) - self.storage:GetHeight(fromIndex))
     local horizontalDistance = self.interval * direction.distance
-    -- A route edge must satisfy both independent walking limits; a steep long slope cannot bypass the step limit.
-    if heightDifference > self.maxClimb or math.atan2(heightDifference, horizontalDistance) > self.maxSlopeRadians then
-        return false
+    if math.atan2(heightDifference, horizontalDistance) > self.maxSlopeRadians then
+        return false, explain and "slope_between_points" or nil
     end
 
     -- Diagonal motion requires both orthogonal side samples so the route cannot cut through a blocked corner.
@@ -207,7 +227,7 @@ function this:CanTraverse(fromIndex, direction)
         local column, row = self:GridCoordinates(fromIndex)
         if not self:IsWalkable(self:Index(column + direction.dx, row))
             or not self:IsWalkable(self:Index(column, row + direction.dy)) then
-            return false
+            return false, explain and "diagonal_corner" or nil
         end
     end
     return true
@@ -235,10 +255,11 @@ end
 --- The scan avoids repeatedly visiting out-of-bounds square rings when no sample is walkable.
 ---@param position MCP.PathfindingPosition|tes3vector3
 ---@return integer?
-function this:FindNearestWalkable(position)
+function this:FindNearestWalkable(position, budget)
     local bestIndex = nil
     local bestDistance = nil
     for index = 1, self.width * self.height do
+        if budget and not budget:Work() then return nil end
         if self:IsWalkable(index) then
             local world = self:WorldPosition(index)
             local dx = world.x - position.x
@@ -252,52 +273,6 @@ function this:FindNearestWalkable(position)
         end
     end
     return bestIndex
-end
-
---- Insert an A* frontier entry into a binary min-heap ordered by total score.
----@param heap MCP.TerrainGridOpenEntry[]
----@param entry MCP.TerrainGridOpenEntry
-local function PushHeap(heap, entry)
-    table.insert(heap, entry)
-    local index = table.size(heap)
-    while index > 1 do
-        local parent = math.floor(index / 2)
-        if heap[parent].score <= entry.score then
-            break
-        end
-        heap[index] = heap[parent]
-        index = parent
-    end
-    heap[index] = entry
-end
-
---- Remove the lowest-score A* frontier entry while preserving the binary heap invariant.
----@param heap MCP.TerrainGridOpenEntry[]
----@return MCP.TerrainGridOpenEntry?
-local function PopHeap(heap)
-    if table.size(heap) == 0 then
-        return nil
-    end
-    local result = heap[1]
-    local last = table.remove(heap)
-    if table.size(heap) > 0 then
-        local index = 1
-        while true do
-            local left = index * 2
-            if left > table.size(heap) then
-                break
-            end
-            local right = left + 1
-            local child = right <= table.size(heap) and heap[right].score < heap[left].score and right or left
-            if last.score <= heap[child].score then
-                break
-            end
-            heap[index] = heap[child]
-            index = child
-        end
-        heap[index] = last
-    end
-    return result
 end
 
 --- Compute an octile lower bound for an eight-neighbor grid with cardinal and diagonal costs.
@@ -317,58 +292,10 @@ end
 ---@param start MCP.PathfindingPosition|tes3vector3
 ---@param destination MCP.PathfindingPosition|tes3vector3
 ---@return MCP.TerrainGridPath?
-function this:FindPath(start, destination)
-    local startIndex = self:FindNearestWalkable(start)
-    local destinationIndex = self:FindNearestWalkable(destination)
-    if not startIndex or not destinationIndex then
-        return nil
-    end
-    local sampleCount = self.width * self.height
-    local open = table.new(sampleCount, 0)
-    ---@cast open MCP.TerrainGridOpenEntry[]
-    open[1] = { index = startIndex, score = self:Heuristic(startIndex, destinationIndex) }
-    local costs = table.new(sampleCount, 0)
-    ---@cast costs table<integer, number>
-    costs[startIndex] = 0
-    local previous = table.new(sampleCount, 0)
-    ---@cast previous table<integer, integer>
-    local closed = table.new(sampleCount, 0)
-    ---@cast closed table<integer, boolean>
-    while table.size(open) > 0 do
-        local current = PopHeap(open)
-        if current and not closed[current.index] then
-            closed[current.index] = true
-            if current.index == destinationIndex then
-                local indices = table.new(sampleCount, 0)
-                ---@cast indices integer[]
-                local index = destinationIndex
-                while index do
-                    table.insert(indices, 1, index)
-                    index = previous[index]
-                end
-                local positions = table.new(table.size(indices), 0)
-                for pathIndex, sampleIndex in ipairs(indices) do
-                    positions[pathIndex] = self:WorldPosition(sampleIndex)
-                end
-                return { indices = indices, positions = positions, cost = costs[destinationIndex] }
-            end
-            for _, direction in ipairs(directions) do
-                if self:CanTraverse(current.index, direction) then
-                    local neighbor = self:GetNeighborIndex(current.index, direction)
-                    if neighbor and not closed[neighbor] then
-                        local heightDifference = math.abs(self.storage:GetHeight(neighbor) - self.storage:GetHeight(current.index))
-                        local nextCost = costs[current.index] + self.interval * direction.distance + heightDifference
-                        if not costs[neighbor] or nextCost < costs[neighbor] then
-                            costs[neighbor] = nextCost
-                            previous[neighbor] = current.index
-                            PushHeap(open, { index = neighbor, score = nextCost + self:Heuristic(neighbor, destinationIndex) })
-                        end
-                    end
-                end
-            end
-        end
-    end
-    return nil
+function this:FindPath(start, destination, options)
+    options = options or {}
+    options.directions = directions
+    return search.FindPath(self, start, destination, options)
 end
 
 --- Bilinearly interpolate elevation from four sampled grid corners for quality measurements.

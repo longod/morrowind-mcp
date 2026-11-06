@@ -13,6 +13,8 @@ from suites.initial_navigate import CallTool, CellIdentity
 EXPECTED_CELL = "exterior:Seyda Neen:-2,-9"
 INITIAL_POSITION = {"x": -10253.1, "y": -71442.1, "z": 154.0}
 DESTINATION = {"x": -10176.919, "y": -70903.391, "z": 163.634}
+CROSS_CELL_DESTINATION = {**DESTINATION, "y": -65280.0}
+INACTIVE_CACHE_DESTINATION = {**DESTINATION, "y": -57088.0}
 
 
 def HorizontalDistance(first: dict[str, Any], second: dict[str, Any]) -> float:
@@ -34,6 +36,45 @@ def DestinationArguments(position: dict[str, float]) -> dict[str, Any]:
     return {"route_source": "terrain", **{f"position_{axis}": position[axis] for axis in ("x", "y", "z")}}
 
 
+def VerifyTerrainReadiness(endpoint: str, timeout: int, invoke, evaluate, log) -> dict[str, Any]:
+    """Keep absent destination data unknown and a measured exhaustive no_path result complete."""
+    before = Player(endpoint, timeout, invoke, log)
+    if CellIdentity(before["cell"]) != EXPECTED_CELL or HorizontalDistance(before["position"], INITIAL_POSITION) > 8:
+        raise RuntimeError(f"initial0000 no longer matches the terrain readiness fixture: {before}")
+    unavailable_destination = {**DESTINATION, "y": 0.0}
+    deadline = time.monotonic() + 30
+    while True:
+        status = CallTool(endpoint, timeout, invoke, log, "mw-debug-action", {
+            "action": "terrain:GetGridStatus",
+        })["result"]["structuredContent"]
+        if any(cell_id.endswith(":-2,0") for cell_id in status.get("ready_cell_ids", [])):
+            raise RuntimeError(f"The unavailable destination unexpectedly has a resident grid: {status}")
+        if EXPECTED_CELL in status.get("ready_cell_ids", []):
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"The readiness fixture's source grid did not become ready: {status}")
+        time.sleep(0.25)
+    unavailable = CallTool(endpoint, timeout, invoke, log, "mw-route-fetch", {
+        **DestinationArguments(unavailable_destination),
+    })["result"]["structuredContent"]
+    if ("destination_walkable" in unavailable or unavailable.get("search_complete") is not False
+            or unavailable.get("reason") != "terrain_unavailable"):
+        raise RuntimeError(f"An absent terrain grid was reported as proven unreachable: {unavailable}")
+    while True:
+        no_path = CallTool(endpoint, timeout, invoke, log, "mw-route-fetch", {
+            **DestinationArguments(CROSS_CELL_DESTINATION),
+        })["result"]["structuredContent"]
+        if no_path.get("search_complete") is not False:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"The measured no_path query did not finish: {no_path}")
+        time.sleep(0.25)
+    if no_path.get("destination_walkable") is not False:
+        raise RuntimeError(f"The measured exhaustive no_path fixture changed: {no_path}")
+    return {"unavailable_destination": unavailable_destination, "unavailable": unavailable,
+            "no_path_destination": CROSS_CELL_DESTINATION, "no_path": no_path, "grid_status": status}
+
+
 def VerifyContract(endpoint: str, timeout: int, invoke, evaluate, log) -> dict[str, Any]:
     """Require the opt-in enum, backward-compatible default, and experimental descriptions."""
     response = invoke(endpoint, {"method": "tools/list"}, timeout)
@@ -46,8 +87,8 @@ def VerifyContract(endpoint: str, timeout: int, invoke, evaluate, log) -> dict[s
     capabilities = CallTool(endpoint, timeout, invoke, log, "mw-capabilities-fetch", {})["result"]["structuredContent"]["tools"]
     conditions = {tool["name"]: tool["conditions"] for tool in capabilities}
     for description in (tools["mw-route-navigate"]["description"], conditions["mw-route-navigate"]):
-        if "empty travel_nodes array without querying pathgrid travel nodes" not in description:
-            raise RuntimeError("Navigation descriptions do not distinguish terrain startup failures from pathgrid travel-node discovery.")
+        if "exterior" not in description.lower() or "pathgrid" not in description.lower():
+            raise RuntimeError("Navigation descriptions do not identify exterior terrain scope and pathgrid independence.")
     for name in ("mw-route-fetch", "mw-route-navigate"):
         tool = tools[name]
         selector = tool["inputSchema"]["properties"]["route_source"]
@@ -55,6 +96,8 @@ def VerifyContract(endpoint: str, timeout: int, invoke, evaluate, log) -> dict[s
             raise RuntimeError(f"{name} does not expose the expected opt-in route source: {selector}")
         if "experimental" not in tool["description"].lower():
             raise RuntimeError(f"{name} does not identify terrain as experimental.")
+        if "search_complete" not in tool["outputSchema"]["properties"]:
+            raise RuntimeError(f"{name} does not declare incomplete search metadata.")
         invalid = CallTool(endpoint, timeout, invoke, log, name, {
             **DestinationArguments(DESTINATION), "route_source": "invalid",
         }, allow_error=True)
@@ -117,7 +160,7 @@ def VerifyTerrainArrival(endpoint: str, timeout: int, invoke, evaluate, log) -> 
 
 
 def VerifyCancellationAndScope(endpoint: str, timeout: int, invoke, evaluate, log) -> dict[str, Any]:
-    """Cancel a terrain route and reject a cross-boundary locator without pathgrid fallback."""
+    """Cancel a terrain route, then physically enter the fixed northern exterior cell."""
     try:
         started = CallTool(endpoint, timeout, invoke, log, "mw-route-navigate", {
             "action": "navigate", **DestinationArguments(INITIAL_POSITION),
@@ -128,19 +171,94 @@ def VerifyCancellationAndScope(endpoint: str, timeout: int, invoke, evaluate, lo
         cancelled = Navigation(endpoint, timeout, invoke, log)
         if cancelled.get("status") != "cancelled" or cancelled.get("active") or cancelled.get("route_source") != "terrain" or cancelled.get("navigation_id") != started["navigation_id"]:
             raise RuntimeError(f"Terrain cancellation did not retain the attempt: {cancelled}")
-        outside = {**DESTINATION, "y": -65536.0}
-        rejected = CallTool(endpoint, timeout, invoke, log, "mw-route-navigate", {
-            "action": "navigate", **DestinationArguments(outside),
-        }, allow_error=True)["result"]
-        failure = rejected.get("structuredContent", {})
-        failed_state = Navigation(endpoint, timeout, invoke, log)
-        if rejected.get("isError") is not True or failure.get("reason") != "terrain_unsupported" or failure.get("movement_started") is not False or failure.get("route_source") != "terrain":
-            raise RuntimeError(f"Out-of-cell terrain request was not explicitly rejected: {rejected}")
-        if failed_state.get("status") != "failed" or failed_state.get("route_source") != "terrain" or failed_state.get("navigation_id") != failure.get("navigation_id"):
-            raise RuntimeError(f"Terrain start failure was not retained: {failed_state}")
-        return {"cancelled": cancelled, "unsupported": failure, "failed_state": failed_state}
+        crossing = WalkFixedTerrain(endpoint, timeout, invoke, log, CROSS_CELL_DESTINATION, (-2, -8))
+        return {"cancelled": cancelled, "crossing": crossing}
     finally:
         CallTool(endpoint, timeout, invoke, log, "mw-route-navigate", {"action": "cancel_navigation"}, allow_error=True)
+
+
+def WalkFixedTerrain(endpoint: str, timeout: int, invoke, log, destination: dict[str, float],
+                     expected_grid: tuple[int, int]) -> dict[str, Any]:
+    """Keep the chosen endpoint fixed; status alone cannot establish boundary crossing or arrival."""
+    before = Player(endpoint, timeout, invoke, log)
+    try:
+        response = CallTool(endpoint, timeout, invoke, log, "mw-route-navigate", {
+            "action": "navigate", **DestinationArguments(destination),
+        }, allow_error=True)["result"]
+        if response.get("isError") is True:
+            diagnostics = CallTool(endpoint, timeout, invoke, log, "mw-debug-action", {
+                "action": "terrain:GetGridStatus",
+            })["result"]["structuredContent"]
+            after = Player(endpoint, timeout, invoke, log)
+            raise RuntimeError(f"Fixed cross-cell terrain start failed: response={response}, player={after}, diagnostics={diagnostics}")
+        started = response["structuredContent"]
+        deadline = time.monotonic() + 180
+        while True:
+            state = Navigation(endpoint, timeout, invoke, log)
+            after = Player(endpoint, timeout, invoke, log)
+            if state.get("navigation_id") != started.get("navigation_id") or state.get("route_source") != "terrain":
+                raise RuntimeError(f"Cross-cell terrain attempt identity changed: {state}")
+            if not state.get("active"):
+                if state.get("status") != "completed":
+                    raise RuntimeError(f"The fixed cross-cell terrain route failed: state={state}, player={after}")
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"The fixed cross-cell terrain route timed out: state={state}, player={after}")
+            time.sleep(0.5)
+        cell = after["cell"]
+        if cell.get("isInterior") or (cell.get("gridX"), cell.get("gridY")) != expected_grid:
+            raise RuntimeError(f"Physical arrival did not enter the expected exterior cell {expected_grid}: {after}")
+        if HorizontalDistance(after["position"], destination) > 48:
+            raise RuntimeError(f"Completed cross-cell route did not physically reach the fixed endpoint: {after}")
+        return {"before": before, "after": after, "initial_cell_id": CellIdentity(before["cell"]),
+                "final_cell_id": CellIdentity(cell), "destination": destination, "navigation": state}
+    finally:
+        CallTool(endpoint, timeout, invoke, log, "mw-route-navigate", {"action": "cancel_navigation"}, allow_error=True)
+
+
+def WaitForActiveTerrain(endpoint: str, timeout: int, invoke, log, expected_grid: tuple[int, int]) -> dict[str, Any]:
+    """Wait for a fixed destination's naturally activated grid, without loading or moving anything."""
+    deadline = time.monotonic() + 30
+    suffix = f":{expected_grid[0]},{expected_grid[1]}"
+    while True:
+        status = CallTool(endpoint, timeout, invoke, log, "mw-debug-action", {
+            "action": "terrain:GetGridStatus",
+        })["result"]["structuredContent"]
+        active = set(status.get("active_cell_ids", []))
+        if any(cell_id in active and cell_id.endswith(suffix) for cell_id in status.get("ready_cell_ids", [])):
+            return status
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Fixed terrain grid {expected_grid} did not become active and ready: {status}")
+        time.sleep(0.25)
+
+
+def VerifyInactiveCache(endpoint: str, timeout: int, invoke, evaluate, log) -> dict[str, Any]:
+    """Require retention ON and actual deactivation before testing the old terrain snapshot."""
+    status = CallTool(endpoint, timeout, invoke, log, "mw-debug-action", {
+        "action": "terrain:GetGridStatus",
+    })["result"]["structuredContent"]
+    if status.get("retain_inactive_grids") is not True:
+        raise RuntimeError("The retained terrain suite requires development.retainInactiveTerrainGrids=true.")
+    try:
+        adjacent_status = WaitForActiveTerrain(endpoint, timeout, invoke, log, (-2, -8))
+        adjacent_crossing = WalkFixedTerrain(endpoint, timeout, invoke, log, CROSS_CELL_DESTINATION, (-2, -8))
+    except RuntimeError as error:
+        raise RuntimeError(f"Inactive-cache prerequisite failed at the adjacent fixed northern crossing: {error}") from error
+    next_status = WaitForActiveTerrain(endpoint, timeout, invoke, log, (-2, -7))
+    crossing = WalkFixedTerrain(endpoint, timeout, invoke, log, INACTIVE_CACHE_DESTINATION, (-2, -7))
+    status = CallTool(endpoint, timeout, invoke, log, "mw-debug-action", {
+        "action": "terrain:GetGridStatus",
+    })["result"]["structuredContent"]
+    if EXPECTED_CELL in status.get("active_cell_ids", []) or EXPECTED_CELL not in status.get("ready_cell_ids", []):
+        raise RuntimeError(f"The original grid was not proven inactive and resident: {status}")
+    if status.get("resident_ready_count", 0) <= status.get("active_ready_count", 0):
+        raise RuntimeError(f"No retained inactive grid is visible in diagnostics: {status}")
+    candidate = CallTool(endpoint, timeout, invoke, log, "mw-route-fetch", DestinationArguments(INITIAL_POSITION))["result"]["structuredContent"]
+    if candidate.get("destination_walkable") is not True or candidate.get("search_complete") is False:
+        raise RuntimeError(f"The inactive resident start grid is not reachable through completed terrain: {candidate}")
+    return {"adjacent_crossing": adjacent_crossing, "adjacent_grid_status": adjacent_status,
+            "crossing": crossing, "next_grid_status": next_status,
+            "inactive_cell_id": EXPECTED_CELL, "grid_status": status, "candidate": candidate}
 
 
 SUITE = Suite(

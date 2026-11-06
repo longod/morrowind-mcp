@@ -10,23 +10,24 @@ Open design decisions and implementation follow-up are tracked in [Terrain Navig
 
 ## Scope
 
-- Support walking in active exterior cells only.
-- Keep no terrain-grid cache for inactive cells.
+- Support walking across completed neighboring exterior grids, including retained inactive grids when enabled.
+- Completed inactive grids may be retained by `development.retainInactiveTerrainGrids` (default `false`).
 - Do not support interiors, swimming, levitation, jumping, bridges, or overlapping floors initially.
 - Use terrain height and normal data without reading terrain texture pixels.
-- Treat pathgrid travel doors and remote-cell planning as separate concerns.
+- Support observed exterior-to-exterior teleport doors as explicit travel candidates independently of pathgrid coverage. Never activate them automatically or transit interiors.
 
 ## Experimental Tool Integration
 
 `mw-route-navigate` and `mw-route-fetch` accept `route_source` with values `pathgrid` and `terrain`. The default remains `pathgrid`; existing callers retain their previous behavior. The descriptions identify terrain navigation as experimental.
 
-- `mw-route-navigate action=navigate route_source=terrain` searches one completed active exterior grid. Start and destination must identify the same cell, and their XY coordinates must lie inside that cell's half-open bounds. Interior, cross-cell, and out-of-cell locators are unsupported. There is no pathgrid fallback.
+- `mw-route-navigate action=navigate route_source=terrain` searches completed neighboring exterior grids. Coordinate-only destinations select resident data by `floor(x/8192), floor(y/8192)`, including negative coordinates and exact boundaries. Explicit interiors remain unsupported. Unknown cells are not forced to load. There is no pathgrid fallback.
 - `mw-route-fetch mode=routes route_source=terrain` uses the same terrain-only search for an optional destination's `destination_walkable` result. This Boolean means a candidate is currently known, not that object obstacles have been checked. Pending, unavailable, and disconnected grids cannot provide a candidate.
-- Travel-node discovery remains pathgrid-based regardless of `route_source`. Terrain failures do not discover or activate travel nodes.
+- `route_source` selects destination and travel-node queries, including discovery without a destination. Terrain uses primitive exterior-to-exterior door observations and terrain attachments, never pathgrid nodes. Walk-only navigation has priority; a known full route requiring travel returns `requires_travel_activation`, `movement_started=false` and reachable candidates. Directed teleports charge attachment distance rather than world endpoint distance. Activation remains a separate client action.
+- Terrain discovery from an explicit interior start returns an empty complete provider result; unsupported navigation still fails with `terrain_unsupported`. Unsupported input is not a search-budget exhaustion.
 - Cancellation ignores the selected source. `mw-route-fetch mode=navigation` reports the latest actual attempt, including its `route_source`, regardless of the query's selector.
-- Start responses, start failures, and retained navigation state identify `route_source`. Terrain startup distinguishes `terrain_pending`, `terrain_unavailable`, `terrain_unsupported`, and `no_path`. Existing navigation IDs, replacement, cancellation, and load/reset behavior are unchanged.
+- Start responses, start failures, and retained navigation state identify `route_source`. Terrain startup distinguishes `terrain_pending`, `terrain_unavailable`, `terrain_unsupported`, `no_path` and `search_limit`. Existing navigation IDs, replacement, cancellation, and load/reset behavior are unchanged.
 
-The navigator copies terrain samples into waypoints without pathgrid edge metadata, appends the requested destination when it differs from the last sample, and follows them using the existing `StartRoute` controller. `route_node_count` counts terrain samples, not the appended endpoint. The nearest walkable sample is selected using the existing grid algorithm; proximity does not prove that the attachment from the actual position is physically traversable.
+The navigator copies terrain samples into waypoints without pathgrid edge metadata, removes consecutive seam duplicates, appends the requested destination when it differs from the last kept sample, and follows them using the existing `StartRoute` controller. `route_node_count` counts deduplicated samples, not the appended endpoint. The nearest walkable sample is selected using the existing grid algorithm; proximity does not prove that the attachment from the actual position is physically traversable.
 
 This mode does not perform object-obstacle raycasts, learn blocked edges, or reroute during route search. It calls the manager with the internal option `validateObstacles=false`. Existing learned blocked-edge constraints are still respected if another query previously changed that grid. Disabling route-search validation does not disable terrain height-source fallback rays or the existing navigator's movement-time ray.
 
@@ -75,24 +76,56 @@ Terrain navigation lives under `MWSE/mods/morrowind-mcp/navigation/terrain/`:
 
 - `source.lua`: MWSE terrain and collision access, including every height sampling implementation.
 - `storage.lua`: replaceable flat-array storage.
-- `grid.lua`: coordinates, traversal rules, and A*.
+- `grid.lua`: cell-local coordinates, traversal rules and a search adapter.
+- `search.lua`: lazy multi-cell A*, walk-only candidate trees and reverse reachability.
+- `diagnostics.lua`: deferred, bounded failure reachability/frontier summaries, separate from request search work.
 - `builder.lua`: resumable generation jobs.
-- `manager.lua`: active-cell ownership and lifecycle.
+- `manager.lua`: active jobs, resident snapshots, coordinate lookup, travel attachments and lifecycle.
 - `parameters.lua`: private terrain-navigation tuning constants.
 - `raycast.lua`: candidate-edge validation and hit classification.
 - `quality.lua`: resolution and approximation measurements.
 
 ## Grid Model
 
-- One grid owns one active exterior cell.
+- One grid owns one exterior cell's completed numeric snapshot; activation and residence are distinct.
 - Samples are stored in flat arrays; per-sample tables and explicit edge tables are prohibited.
 - Neighbor relationships are derived from coordinates when queried.
 - Eight-direction movement is allowed, with diagonal corner cutting prohibited.
-- Initial movement parameters are a maximum slope of 46 degrees and maximum climb of 34 game units, pending measurement against the original engine.
-- Water classification uses the cell water level. Initial walking routes do not traverse water unless a later movement policy explicitly allows it.
+- Continuous LAND traversal requires walkable sampled normals and a segment slope at most 46 degrees. There is no fixed absolute rise cap between samples. `maxClimb` remains reserved compatibility metadata (default 34), not an active LAND constraint or a detector of actual steps.
+- Water classification uses the cell water level. The current walking grid excludes **any submerged terrain**, even shallow ground the game may permit the player to wade across. Wading/swimming depth, abilities and controller transitions are not modeled; see [NEXT TASK: Wading and Swimming Policy](terrain-navigation-proposals.md#next-task-wading-and-swimming-policy). No water policy is enabled by the new integration fixtures.
 - Completed grids contain only data needed for route queries. Builder-only data is released.
 
-The current climb check limits the absolute elevation difference of adjacent samples independently of their slope. At interval 128, the 34-unit limit restricts a cardinal edge to approximately 14.9 degrees even when its sampled normal satisfies the 46-degree limit. This resolution-dependent conservatism is unchanged by the experimental integration; distinguishing continuous slopes from discrete steps remains follow-up work.
+Node identity is the existing `cellutil.GetIdentityKey(cell)` plus a flat sample index. A numeric grid-coordinate index resolves neighbors and inactive endpoints without reacquiring engine cell userdata. Native tool locator resolution reuses `tes3.getCell({position=...})`; it does not invent or parse cell identity strings. Same-cell goals may detour through neighboring grids.
+
+Cardinal neighboring grids connect only at duplicate, walkable samples with identical XY, equal intervals and heights agreeing within 0.001 units. These links cost zero, not one interval, and cannot perform vertical jumps. Diagonal cells never connect directly at a corner. Local diagonal motion still requires both orthogonal samples and preserves normal/segment slope, water and learned direction restrictions. Raw paths retain per-sample cell identity and incoming transition kind; navigator waypoints are copied numeric positions.
+
+## Request Search Budget
+
+Both providers share `navigation/search_budget.lua`: provisional defaults are 100,000 expansions, 50 milliseconds and a clock check every 128 operations. Limits and a seconds clock are injectable on the search/provider side, not in grid data or MCM. One MCP request shares consumption across nearest scans, walking, full travel classification, candidate attachments, forward/reverse discovery and reroutes. Neighbor work and reconstruction also check the clock. Checks are batched; 50 ms is not a hard real-time frame guarantee and is not the builder frame budget.
+
+Search state is allocated lazily for visited samples, never for every resident world sample. Walking uses an octile lower bound; terrain travel searches use zero heuristic. Pathgrid retains ordinary point-to-point A*. Door discovery uses a shared walk-only shortest-path tree (pathgrid keeps point-to-point for one candidate and no traversal for zero), stopping once its targets settle. Reverse walk-only reachability respects actual edge direction. Weighted route cost remains distinct from reported geometric `walk_distance`; candidate routes are not materialized individually and query results are not cached persistently.
+
+`search_limit` is incomplete, not exhaustive `no_path`, and cannot start movement. `mw-route-fetch` marks incomplete discovery with `search_complete=false` and a reason; unresolved target relations stay `unknown` and unresolved `destination_walkable` is omitted, never coerced to false. Pending terrain endpoints/frontiers are unresolved (`terrain_pending`); unavailable start or destination data reports `terrain_unavailable`. Reverse discovery also reports incomplete `terrain_pending` if a requested marker remains unresolved at a pending frontier; an irrelevant pending frontier does not invalidate already settled marker relations. Complete queries preserve explicit false/true semantics, including exhaustive `no_path`, unsupported terrain and reasonless pathgrid misses. A previously proven `requires_travel_activation` remains valid if only candidate discovery runs out of budget; its `search_complete` is false. `no_path` describes only the completed known graph, not physical unreachability in unobserved terrain.
+
+`terrain:GetGridStatus.last_search` separates request expansions, work, elapsed time, settled cells, considered seam edges and sampled whole-Lua-heap peak delta from resident payload estimates. Heap sampling is not an allocation total or process-memory measurement.
+
+### Deferred Failure Diagnostics
+
+Failed queries retain only the latest bounded query trace. The **next** existing `terrain:GetGridStatus` request builds `last_search.diagnostics`, caches the primitive summary and releases that trace. No postmortem traversal runs inside `FindPath`, before walking/full-route/discovery finish sharing their original wall-clock deadline. Repeated status polls reuse the summary. New searches, grid registration/removal/deactivation, load/clear and release invalidate the trace; early locator failures leave `last_search` absent rather than publishing an older failure. No engine cells, userdata, manager closure, permanent per-sample graph or world snapshot are retained by the trace.
+
+- `last_search.start_position` / `goal_position` copy the actual query coordinates. Diagnostic `start_sample` / `goal_sample` identify the **nearest walkable attachments**, not the player or door: cell identity, flat index, zero-based column/row, XYZ, signed sample-minus-query delta and 3D distance, packed flags, classification, learned mask, water level, interval and slope limit. `max_climb` is retained metadata with `max_climb_applied=false`, not an active constraint. An endpoint without a walkable sample remains absent; `no_search` does not reuse an old attachment. Stored flags explain normal-slope classification; the original numeric surface normal is not retained.
+- `reachable_count`, `reachable_cells` (counts and XYZ bounds), `goal_settled` and `closest_reached` describe the original settled set. `frontier` counts first-failing predicates on real local/seam edges toward unsettled samples, separately from `accepted_into_settled`, `accepted_into_unsettled` and `rejected_into_settled`. Out-of-cell local directions are not imaginary rejected edges; actual crossings use cardinal seams. Forward `near_goal` holds the nearest 24 representative rejections, with two more per reason in `by_reason`. These are examples, not an assertion that every rejection causes the target failure.
+- Local reasons are `unsampled`, `water`, `normal_slope`, `learned_blocked`, `slope_between_points` and `diagonal_corner`. Current LAND edges never report `climb_height`; older artifacts retain that pre-fix reason. `unavailable` is used for absent endpoint/neighbor samples. Seam reasons distinguish `missing_neighbor`, `pending_neighbor`, `interval_mismatch`, `alignment_index`, `seam_walkability` and `seam_height_gap`. Both sides' available samples retain heights/flags; edges report actual height difference, horizontal distance and allowed height difference (`tan(maxSlopeRadians) * horizontalDistance`, or 0.001 for a seam), learned direction and diagonal side samples. All predicates are the same functions used by live routing.
+- `goal_neighbors` reports all eight **incoming** local edges, source reachability, classification, heights and corner guards. `goal_component` is an independent reverse BFS over actual incoming walk/seam edges, not A* or a relaxed graph. Only after that component completes are its incoming rejection examples populated. `start_settled_rejection_counts` and examples marked `connects_start_to_goal_component=true` connect a concrete cut to the original reachable set. `start_settled_overlap=0` alone is not a physical-world impossibility proof. Completion is scoped to the resident graph; `pending_boundary` reports unfinished neighboring grids.
+- Bounds: at most 32,768 retained settled samples, 8,192 reverse-component samples, 16 reported cells per set (`cells_truncated` separately), 24 nearest edges per frontier and two forward examples per reason; goal neighbors always have eight entries. A separate private 250 ms budget checks every 128 operations. It is batched, not a hard real-time deadline; bounded sorting and JSON encoding are not preempted. `duration_milliseconds`, `samples_examined`, `operations`, `state` and `truncated` belong only to diagnostics. `trace_limit`, `reverse_sample_limit`, `diagnostic_limit`, `no_search` and `invalidated` never alter the original `reason`, expansions, elapsed time or search budget. A truncated postmortem is not a complete cut proof.
+
+Each built failure emits one concise INFO summary; details remain in the existing debug action response regardless of logger level. No extra MCM settings, tools, resources, screenshots or movement are needed. The entrance suite already saves the entire status after each route query; client latency and original server last-search time are not overwritten by diagnostic duration. See the [measured terrain0000 Addamasartus cut](server-integration-testing.md#terrain0000-addamasartus-failure-diagnosis) for saved-run evidence and its limits.
+
+`goal_component.frontier` is a rejection-only boundary report, not a second forward-edge census: its `rejection_counts` and `near_goal` include local and seam cut edges; its supplementary `by_reason` currently covers seams only. The shared-shaped `accepted_into_settled`, `accepted_into_unsettled` and `rejected_into_settled` fields are unused zeros in this component report. Use the original forward `frontier` for those counters, and the component's `near_goal` plus `start_settled_rejection_counts` for local goal-cut evidence.
+
+The former independent 34-unit rise cap restricted cardinal edges at interval 128 to approximately 14.9 degrees even when their sampled normals satisfied the 46-degree limit. That resolution-dependent rejection is removed for continuous LAND: a 26.565-degree ramp with matching normals is traversable in both directions at intervals 64, 128 and 256, including a duplicated cardinal seam. Normal classification and segment slope remain independent requirements, not alternatives. Two endpoint heights cannot identify a discrete vertical discontinuity; actual step detection and its policy remain future work. This change adds no jumping, swimming, bridge support or endpoint/controller changes.
+
+The fixed `initial0000` northern and Addamasartus routes historically returned `no_path` before the rise-cap fix; those results are not current-policy reachability guarantees. Water was a plausible separating feature, but rejected-edge depth measurements did not establish the cause. Submerged-ground exclusion and normal/segment slope checks can still omit physically traversable game routes; historical failures neither establish true physical unreachability nor show that A* is wrong. The independent `terrain0000` entrance results are recorded [separately](server-integration-testing.md#terrain0000-named-entrances), retaining the original fixtures and pre-fix evidence.
 
 ## Resolution
 
@@ -131,12 +164,16 @@ Time checks may be batched after several samples to reduce clock-call overhead. 
 ## Active-Cell Lifecycle
 
 - `cellActivated`: queue an exterior-cell build.
-- `cellDeactivated`: cancel its build and release both incomplete and completed data immediately.
+- `cellDeactivated`: always cancel incomplete builds. Release completed data by default; retain numeric snapshots when the retention option is enabled.
 - `loaded`: release all state, then discover the current active exterior cells again.
 - `simulate`: spend one bounded generation step.
 - shutdown: unregister callbacks and release all jobs, safe handles, and grids.
 
 The player's current cell has highest build priority. Other active exterior cells are ordered by grid distance from it. Queries distinguish `pending`, `ready`, and `unavailable`.
+
+The Development MCM toggle **Retain Inactive Terrain Grids** uses the existing saved configuration and applies before queries on the next safe frame, without restarting. Enabling it cannot restore discarded data. Disabling it releases every inactive grid and coordinate-index entry, preserving active grids, active jobs and copied navigator waypoints. Loading, clearing and shutdown release everything regardless of the option. Runtime operations never force garbage collection. Completed snapshots retain learned blocked directions until released; reactivation reuses them without refreshing terrain.
+
+Diagnostics distinguish active cells, active-ready grids and resident-ready grids, with resident sample count and an estimated dense-array payload of 24 bytes per sample (three LuaJIT TValue arrays). This is not process memory: at interval 128, 4,225 samples cost 101,400 bytes before tables, identities, indexes and allocator overhead. Retention has no capacity limit or eviction; memory can grow substantially in the 32-bit game.
 
 The manager accepts an optional internal `onChanged("terrain", cellId)` callback. It fires when a grid becomes `ready`, when a completed grid is removed, and when static-obstacle learning changes a grid edge. The callback is notification-only and must not mutate manager or grid state; consumers such as debug visualization defer their refresh work until a later frame. It is not an MCP client notification.
 
@@ -149,13 +186,13 @@ The manager's default internal query validates candidate route edges with bounde
 - Actor or moving-object hits do not become persistent blocked edges.
 - Grid edges are validated as single segments; subdivided and slope-following obstacle validation remains deferred.
 - A blocked candidate edge causes route recomputation.
-- Same-cell route queries perform at most eight static-obstacle path attempts by default, including the initial attempt.
+- Validated queries perform at most eight attempts with the same request budget. Walk edges are learned on their owning active grid; inactive object geometry is never claimed validated. Seam and teleport transitions are not raycast walk segments.
 
 ## Storage
 
 The first implementation uses ordinary Lua flat arrays. Grid algorithms access data only through the storage module so a later LuaJIT FFI implementation does not alter traversal or builder contracts.
 
-Terrain-navigation parameters are private implementation details in `navigation/terrain/parameters.lua`. They are not part of `settings.defaultConfig`, the saved mod config, or MCM.
+Numerical terrain/search tuning remains private in `navigation/terrain/parameters.lua`. The sole authorized user-facing exception is the retention policy described above.
 
 ## Testing
 
@@ -165,6 +202,7 @@ Terrain-navigation parameters are private implementation details in `navigation/
 - A rejected heightfield source is logged as a warning with its reason so a fallback is never silent.
 - UnitWind verifies that terrain-only queries perform one A* search without obstacle validation or learning, and that terrain navigation never falls back to pathgrid while retaining existing stopping and cleanup behavior.
 - The `terrain-navigate` server integration suite uses the fixed `initial0000` exterior fixture to verify the opt-in contract, physical same-cell arrival, retained source/attempt identity, cancellation, and unsupported locators. See [Server Integration Testing](server-integration-testing.md#terrain-navigation).
+- The independent `terrain-draren-thiralas` and `terrain-addamasartus` suites fresh-load `terrain0000` and require fixed outdoor arrival before one explicitly authorized named-door activation. The house additionally prohibits sampled exterior detours; the cave requires physical exterior crossing. These are test-specific policies, not restrictions on general same-cell searches. The recorded house run passed; the cave returned planning `no_path`, so it does not prove a successful terrain crossing or cave entry.
 
 ## Measured Parameters
 
@@ -196,7 +234,7 @@ These values are the builder's accumulated Step work duration from [result_20260
 
 - Establish terrain-only navigation through explicit experimental tool arguments before automatic provider selection or graph fusion. Default pathgrid navigation remains unchanged.
 - Reuse the existing navigator and stopping conditions; defer route-search obstacle validation and obstacle-driven replanning in the experimental mode.
-- Active exterior cells only; no inactive-cell terrain cache.
+- Completed neighboring exterior grids are searchable; inactive retention is opt-in and defaults OFF.
 - Ordinary Lua flat arrays precede FFI optimization.
 - Time, sample-count, and hybrid generation budgets are runtime options.
 - Scene-graph ray picking is an approximation for player-volume collision.

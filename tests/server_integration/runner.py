@@ -85,7 +85,7 @@ def WaitForReady(status_path: Path, run_id: str, timeout_seconds: int) -> dict[s
 
 
 def ExecuteSuite(endpoint: str, suite: Suite, cases: dict[str, CaseDefinition], timeout_seconds: int,
-                 invoke, evaluate, log) -> list[dict[str, Any]]:
+                 invoke, evaluate, log, on_failure=None) -> list[dict[str, Any]]:
     """Run suite invocations in declared order while retaining every Inspector response."""
     records: list[dict[str, Any]] = []
     for index, invocation in enumerate(suite.cases):
@@ -102,11 +102,13 @@ def ExecuteSuite(endpoint: str, suite: Suite, cases: dict[str, CaseDefinition], 
                 details = invocation.execute(endpoint, timeout_seconds, invoke, evaluate, log)
                 if details is not None:
                     record["details"] = details
-            except (IntegrationError, RuntimeError) as error:
+            except (RuntimeError, subprocess.TimeoutExpired) as error:
                 record["status"] = "failed"
                 record["error"] = str(error)
                 records.append(record)
                 log(f"[FAILED] {invocation.id}: {error}")
+                if on_failure is not None:
+                    on_failure("failure", invocation.id)
                 for remaining in suite.cases[index + 1:]:
                     skipped_id = f"wait: {remaining.seconds:.1f} seconds" if isinstance(remaining, Wait) else remaining.id
                     records.append({"kind": "scenario" if isinstance(remaining, Scenario) else "case", "id": skipped_id,
@@ -138,15 +140,20 @@ def ExecuteSuite(endpoint: str, suite: Suite, cases: dict[str, CaseDefinition], 
             failures = evaluate(response.document, definition.BuildAssertions(invocation.parameters))
             if failures:
                 raise IntegrationError(f"Case {definition.id} assertions failed: {', '.join(failures)}")
-        except (IntegrationError, RuntimeError) as error:
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
             record["status"] = "failed"
             record["error"] = str(error)
             records.append(record)
             log(f"[FAILED] {definition.id}: {error}")
+            if on_failure is not None:
+                on_failure("failure", definition.id)
             for remaining in suite.cases[index + 1:]:
                 if isinstance(remaining, Wait):
                     skipped_id = f"wait: {remaining.seconds:.1f} seconds"
                     skipped = {"kind": "wait", "seconds": remaining.seconds, "status": "skipped"}
+                elif isinstance(remaining, Scenario):
+                    skipped_id = remaining.id
+                    skipped = {"kind": "scenario", "id": skipped_id, "status": "skipped"}
                 else:
                     skipped_id = remaining.case_id
                     skipped = {"kind": "case", "id": remaining.case_id, "parameters": remaining.parameters, "status": "skipped"}
@@ -157,6 +164,80 @@ def ExecuteSuite(endpoint: str, suite: Suite, cases: dict[str, CaseDefinition], 
         record["status"] = "passed"
         records.append(record)
     return records
+
+
+class ScreenshotArtifacts:
+    def __init__(self, configuration: dict[str, Any], output_dir: Path, timestamp: str, run_id: str,
+                 timeout_seconds: int, invoke) -> None:
+        self.source_dir = Path(configuration["Paths"]["modDataDir"]) / "temp" / "screenshot"
+        self.endpoint = configuration["Connection"]["url"]
+        self.output_dir = output_dir
+        self.timestamp = timestamp
+        self.run_id = run_id
+        self.timeout_seconds = timeout_seconds
+        self.invoke = invoke
+        self.connected = False
+        self.records: list[dict[str, Any]] = []
+
+    def Capture(self, kind: str, case_id: str | None = None) -> None:
+        stem = f"screenshot_{self.timestamp}_{kind}_{len(self.records) + 1}"
+        requested_name = f"{stem}_{self.run_id}"
+        record = {"kind": kind, "case_id": case_id, "requested_name": requested_name,
+                  "source": None, "path": None, "state": "server_unavailable", "error": None}
+        self.records.append(record)
+        if not self.connected:
+            return
+        try:
+            response = self.invoke(self.endpoint, {"method": "tools/call", "tool_name": "mw-screenshot-save",
+                                   "arguments": {"capture_with_ui": True, "file_name": requested_name}},
+                                   self.timeout_seconds)
+            record["response"] = response.result
+            if response.result.get("isError") is True:
+                raise IntegrationError(f"Screenshot tool returned isError=true: {response.result}")
+            links = [entry for entry in response.result.get("content", []) if entry.get("type") == "resource_link"]
+            if len(links) != 1 or links[0].get("name") not in {requested_name + ".png", requested_name + ".jpg"}:
+                raise IntegrationError("Screenshot tool did not return the requested image resource link.")
+            name = links[0]["name"]
+            record.update(source=str(self.source_dir / name), path=str(self.output_dir / (stem + Path(name).suffix)),
+                          state="requested")
+        except Exception as error:
+            record.update(state="capture_failed", error=f"{type(error).__name__}: {error}")
+
+    def WaitForFiles(self) -> None:
+        pending = [record for record in self.records if record["state"] == "requested"]
+        if not pending:
+            return
+        deadline = time.monotonic() + 5
+        sizes: dict[str, int] = {}
+        while pending:
+            for record in pending[:]:
+                try:
+                    source = Path(record["source"])
+                    size = source.stat().st_size
+                    if source.is_file() and size > 0 and sizes.get(record["source"]) == size:
+                        record.update(state="ready", error=None)
+                        pending.remove(record)
+                    sizes[record["source"]] = size
+                except OSError as error:
+                    record["error"] = f"{type(error).__name__}: {error}"
+            remaining = deadline - time.monotonic()
+            if not pending or remaining <= 0:
+                break
+            time.sleep(min(0.25, remaining))
+        for record in pending:
+            record.update(state="missing", error=record["error"] or "Image did not finish writing before shutdown.")
+
+    def Copy(self) -> None:
+        for record in self.records:
+            if record["state"] != "ready":
+                continue
+            try:
+                destination = Path(record["path"])
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(record["source"], destination)
+                record["state"] = "saved"
+            except OSError as error:
+                record.update(state="copy_failed", error=f"{type(error).__name__}: {error}")
 
 
 def CopyMwseLog(configuration: dict[str, Any], destination: Path) -> dict[str, str]:

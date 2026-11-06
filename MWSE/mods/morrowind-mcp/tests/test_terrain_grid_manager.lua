@@ -37,6 +37,9 @@ function this.Test()
                 triangle_count = params.interval,
             },
             grid = {
+                cellId = require("morrowind-mcp.tes3.cell").GetIdentityKey(params.cell),
+                gridX = params.cell.gridX,
+                gridY = params.cell.gridY,
                 interval = params.interval,
                 Release = function()
                     releasedGridCount = releasedGridCount + 1
@@ -124,6 +127,50 @@ function this.Test()
         unitwind:expect(manager:GetCellState(cell)).toBe("pending")
         manager:Release()
         unitwind:expect(callbacks[tes3.event.simulate] == nil).toBe(true)
+        unitwind:expect(table.size(manager.jobs)).toBe(0)
+    end)
+
+    unitwind:test("Retention preserves completed inactive grids but never builders", function()
+        local cell, neighbor = Cell("retain", -1, 0), Cell("pending", 0, 0)
+        unitwind:mock(tes3, "makeSafeObjectHandle", Handle)
+        local manager = managerModule.new({ builderFactory = Builder, retainInactiveGrids = true })
+        manager:QueueCell(cell)
+        manager:Step()
+        local _, grid = manager:GetCellState(cell)
+        assert(grid)
+        manager:DeactivateCell(grid.cellId)
+        unitwind:expect(manager:GetGridAt(-1, 0)).toBe(grid)
+        unitwind:expect(manager:QueueCell(cell)).toBe(false)
+        unitwind:expect(manager:GetStatus().active_ready_count).toBe(1)
+        manager:QueueCell(neighbor)
+        manager:DeactivateCell("exterior:pending:0,0")
+        unitwind:expect(table.size(manager.jobs)).toBe(0)
+        local before = releasedGridCount
+        manager:SetRetainInactiveGrids(false)
+        unitwind:expect(manager:GetGridAt(-1, 0)).toBe(grid)
+        manager:DeactivateCell(grid.cellId)
+        unitwind:expect(manager:GetGridAt(-1, 0)).toBe(nil)
+        manager:SetRetainInactiveGrids(false)
+        manager:SetRetainInactiveGrids(true)
+        unitwind:expect(manager:GetGridAt(-1, 0)).toBe(nil)
+        unitwind:expect(releasedGridCount - before).toBe(1)
+    end)
+
+    unitwind:test("Disabling retention releases every inactive grid and preserves active work", function()
+        unitwind:mock(tes3, "makeSafeObjectHandle", Handle)
+        local manager = managerModule.new({ builderFactory = Builder, retainInactiveGrids = true })
+        for index = 1, 3 do manager:QueueCell(Cell("resident", index, 0)); manager:Step() end
+        manager:DeactivateCell("exterior:resident:1,0")
+        manager:DeactivateCell("exterior:resident:2,0")
+        manager:QueueCell(Cell("job", 4, 0))
+        manager:SetRetainInactiveGrids(false)
+        unitwind:expect(manager:GetStatus().ready_count).toBe(1)
+        unitwind:expect(manager:GetStatus().pending_count).toBe(1)
+        unitwind:expect(manager:GetGridAt(1, 0)).toBe(nil)
+        manager:SetRetainInactiveGrids(true)
+        manager:Clear()
+        unitwind:expect(table.size(manager.gridCellIds)).toBe(0)
+        unitwind:expect(table.size(manager.activeCellIds)).toBe(0)
         unitwind:expect(table.size(manager.jobs)).toBe(0)
     end)
 
@@ -269,16 +316,41 @@ function this.Test()
         for _, position in ipairs({ { x = 0, y = 128, z = 0 }, { x = -8193, y = 128, z = 0 },
             { x = -128, y = -1, z = 0 }, { x = -128, y = 8192, z = 0 } }) do
             state, _, reason = manager:FindPath(start, { cell = cell, position = position }, options)
-            unitwind:expect(reason).toBe("terrain_unsupported")
+            unitwind:expect(reason).toBe("terrain_unavailable")
         end
         state, _, reason = manager:FindPath(start,
             { cell = Cell("neighbor", 0, 0), position = { x = 128, y = 128, z = 0 } }, options)
-        unitwind:expect(reason).toBe("terrain_unsupported")
+        unitwind:expect(reason).toBe("terrain_unavailable")
         local interior = { id = "Interior", isInterior = true }
         state, _, reason = manager:FindPath({ cell = interior, position = start.position },
             { cell = interior, position = destination.position }, options)
         unitwind:expect(reason).toBe("terrain_unsupported")
         unitwind:expect(searches).toBe(1)
+    end)
+
+    unitwind:test("Coordinate-only queries use resident grids without native cell lookup", function()
+        local gridModule = require("morrowind-mcp.navigation.terrain.grid")
+        local manager = managerModule.new()
+        for cellX = -1, 0 do
+            local cell = Cell("same", cellX, 0)
+            local grid = gridModule.new({ cellId = require("morrowind-mcp.tes3.cell").GetIdentityKey(cell),
+                gridX = cellX, gridY = 0, originX = cellX * 8192, originY = 0, width = 3, height = 3, interval = 4096 })
+            for row = 0, 2 do for column = 0, 2 do grid:SetSample(column, row, 0, 1) end end
+            manager:RegisterGrid(grid)
+        end
+        unitwind:mock(tes3, "getCell", function() error("Cache queries must not acquire cells") end)
+        local state, path = manager:FindPath({ position = { x = -4096, y = 4096, z = 0 } },
+            { position = { x = 4096, y = 4096, z = 0 } }, { validateObstacles = false })
+        unitwind:expect(state).toBe("ready")
+        assert(path)
+        unitwind:expect(path.cost).toBe(8192)
+        local exact = manager:Locate({ position = { x = 0, y = 4096, z = 0 } })
+        assert(exact)
+        unitwind:expect(exact.gridX).toBe(0)
+        unitwind:expect(manager:GetStatus().last_search ~= nil).toBe(true)
+        manager:FindPath({ position = { x = -4096, y = 4096, z = 0 } },
+            { position = { x = 40960, y = 4096, z = 0 } }, { validateObstacles = false })
+        unitwind:expect(manager:GetStatus().last_search).toBe(nil)
     end)
 
     ---@param warnings string[] Receives every formatted warning raised while a test runs.

@@ -52,6 +52,7 @@ this.defaultConfig = {
         cellBorder = false,
         collisionBox = false,
         pathGrid = false,
+        retainInactiveTerrainGrids = false,
         logLevel = mwse.logLevel.info, ---@type mwseLogger.logLevel
         logToConsole = false,
         unitTest = false,

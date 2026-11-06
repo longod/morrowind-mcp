@@ -1,4 +1,5 @@
 local cellutil = require("morrowind-mcp.tes3.cell")
+local budgets = require("morrowind-mcp.navigation.search_budget")
 
 ---@class MCP.PathfindingLocator
 ---@field cell tes3cell?
@@ -40,6 +41,8 @@ local cellutil = require("morrowind-mcp.tes3.cell")
 ---@field kind "door"
 ---@field doorPosition MCP.PathfindingPosition
 ---@field markerPosition MCP.PathfindingPosition
+---@field sourceIsInterior boolean
+---@field destinationIsInterior boolean
 
 ---@class MCP.PathfindingTravelNodeDestination
 ---@field cellId string
@@ -72,6 +75,8 @@ local cellutil = require("morrowind-mcp.tes3.cell")
 ---@field north MCP.PathfindingNodeIds
 
 ---@class MCP.PathfindingParams
+---@field searchLimits MCP.SearchLimits?
+---@field clock (fun(): number)?
 ---@field exteriorCellSize number?
 ---@field stitchBorderMargin number?
 ---@field stitchMaxHorizontalDistance number?
@@ -85,6 +90,7 @@ local cellutil = require("morrowind-mcp.tes3.cell")
 ---@field vertical number?
 
 ---@class MCP.PathfindingOptions
+---@field budget MCP.SearchBudget?
 ---@field nearestWeights MCP.PathfindingNearestWeights?
 ---@field horizontalWeight number?
 ---@field verticalWeight number?
@@ -123,6 +129,8 @@ local cellutil = require("morrowind-mcp.tes3.cell")
 ---@field startTiming number
 
 ---@class MCP.Pathfinding
+---@field searchLimits MCP.SearchLimits?
+---@field clock (fun(): number)?
 ---@field logger mwseLogger
 ---@field cells table<MCP.CellIdentityKey, MCP.PathfindingCell>
 ---@field gridCellIdByPosition MCP.PathfindingGridCellIds
@@ -255,6 +263,8 @@ function this.new(params)
         cellDeactivatedCallback = nil,
         loadedCallback = nil,
         logger = require("morrowind-mcp.logger").Get({ moduleName = "pathfinding" }),
+        searchLimits = params and params.searchLimits,
+        clock = params and params.clock,
     }
     if params then
         -- Only configuration fields may override graph defaults.
@@ -376,10 +386,11 @@ end
 ---@param cellId MCP.CellIdentityKey
 ---@param position MCP.PathfindingPosition
 ---@return MCP.PathfindingNode?
-function this:FindNearestNodeByPosition(cellId, position)
+function this:FindNearestNodeByPosition(cellId, position, budget)
     local nearestNode = nil
     local nearestScore = nil
     for _, nodeId in ipairs(self.nodeIdsByCellId[cellId] or {}) do
+        if budget and not budget:Work() then return nil end
         local node = self.nodes[nodeId]
         local dx = node.position.x - position.x
         local dy = node.position.y - position.y
@@ -415,6 +426,8 @@ function this:CollectTravelDestinations(cell)
                         sourceCellId = cellId,
                         destinationCellId = destinationCellId,
                         destinationCellName = destination.cell.id,
+                        sourceIsInterior = cell.isInterior == true,
+                        destinationIsInterior = destination.cell.isInterior == true,
                         referenceId = reference.id,
                         kind = "door",
                         doorPosition = CopyPosition(reference.position),
@@ -776,7 +789,7 @@ end
 ---@param locator MCP.PathfindingLocator
 ---@param weights MCP.PathfindingNearestWeights?
 ---@return MCP.PathfindingNode?
-function this:FindNearestNode(locator, weights)
+function this:FindNearestNode(locator, weights, budget)
     local cellId = cellutil.GetIdentityKey(locator.cell)
     if not cellId then
         return nil
@@ -791,6 +804,7 @@ function this:FindNearestNode(locator, weights)
     local nearestNode = nil
     local nearestScore = nil
     for _, nodeId in ipairs(self.nodeIdsByCellId[cellId] or {}) do
+        if budget and not budget:Work() then return nil end
         local node = self.nodes[nodeId]
         local dx = node.position.x - position.x
         local dy = node.position.y - position.y
@@ -853,10 +867,12 @@ end
 
 --- Sum geometric edge lengths for a walk-only route independently of search weights.
 ---@param path MCP.PathfindingResult
----@return number
-function this:PathDistance(path)
+---@param budget MCP.SearchBudget?
+---@return number?
+function this:PathDistance(path, budget)
     local distance = 0
     for _, edgeId in ipairs(path.edgeIds) do
+        if budget and not budget:Work() then return nil end
         local edge = self.edges[edgeId]
         if edge then
             distance = distance + math.sqrt(edge.horizontalDistance * edge.horizontalDistance + edge.verticalDistance * edge.verticalDistance)
@@ -935,33 +951,38 @@ end
 ---@param destinationNode MCP.PathfindingNode
 ---@param options MCP.PathfindingOptions?
 ---@return MCP.PathfindingResult?
+---@return ("search_limit"|"no_path")?
 function this:FindPathBetweenNodes(startNode, destinationNode, options)
-    local nodeCount = table.size(self.nodes)
-    local open = table.new(table.size(self.edges) + 1, 0)
+    options = options or {}
+    local budget = options.budget or budgets.new(self.searchLimits, self.clock)
+    local open = {}
     ---@cast open MCP.PathfindingOpenEntry[]
     open[1] = { nodeId = startNode.id, score = self:Heuristic(startNode, destinationNode, options) }
-    local costs = table.new(nodeCount, 0)
+    local costs = {}
     ---@cast costs MCP.PathfindingCosts
     costs[startNode.id] = 0
-    local previous = table.new(nodeCount, 0)
+    local previous = {}
     ---@cast previous MCP.PathfindingPrevious
-    local closed = table.new(nodeCount, 0)
+    local closed = {}
     ---@cast closed MCP.PathfindingClosed
     -- Heap operations avoid quadratic open-set scans across connected cells.
     while table.size(open) > 0 do
+        if not budget:Work() then return nil, "search_limit" end
         local current = self:PopOpenEntry(open)
         if not current then
             break
         end
         if not closed[current.nodeId] then
+            if not budget:Expand() then return nil, "search_limit" end
             closed[current.nodeId] = true
             if current.nodeId == destinationNode.id then
-                local nodeIds = table.new(nodeCount, 0)
+                local nodeIds = {}
                 ---@cast nodeIds integer[]
-                local edgeIds = table.new(nodeCount, 0)
+                local edgeIds = {}
                 ---@cast edgeIds integer[]
                 local nodeId = destinationNode.id ---@type integer?
                 while nodeId do
+                    if not budget:Work() then return nil, "search_limit" end
                     table.insert(nodeIds, 1, nodeId)
                     local prior = previous[nodeId]
                     if prior then
@@ -976,6 +997,7 @@ function this:FindPathBetweenNodes(startNode, destinationNode, options)
                 return result
             end
             for neighborId, edgeId in pairs(self.edgeIdByNeighborId[current.nodeId] or {}) do
+                if not budget:Work() then return nil, "search_limit" end
                 local edge = self.edges[edgeId]
                 if edge and not edge.blocked and (not options or not options.walkOnly or edge.kind == edgeKind.walk) then
                     if not closed[neighborId] then
@@ -991,7 +1013,7 @@ function this:FindPathBetweenNodes(startNode, destinationNode, options)
         end
     end
     self.logger:debug("No path found: startNodeId=%d destinationNodeId=%d", startNode.id, destinationNode.id)
-    return nil
+    return nil, "no_path"
 end
 
 --- Find a route over the stored graph with A*, returning nil when no route is known.
@@ -999,9 +1021,13 @@ end
 ---@param destination MCP.PathfindingLocator
 ---@param options MCP.PathfindingOptions?
 ---@return MCP.PathfindingResult?
+---@return ("search_limit"|"no_path")?
 function this:FindPath(start, destination, options)
-    local startNode = self:FindNearestNode(start, options and options.nearestWeights)
-    local destinationNode = self:FindNearestNode(destination, options and options.nearestWeights)
+    options = options or {}
+    options.budget = options.budget or budgets.new(self.searchLimits, self.clock)
+    local startNode = self:FindNearestNode(start, options.nearestWeights, options.budget)
+    local destinationNode = self:FindNearestNode(destination, options.nearestWeights, options.budget)
+    if options.budget.limited then return nil, "search_limit" end
     if not startNode or not destinationNode then
         self.logger:debug("Pathfinding skipped because a start or destination node is unavailable.")
         return nil
@@ -1012,64 +1038,150 @@ end
 --- List loaded-cell travel nodes reachable without crossing a travel edge.
 ---@param start MCP.PathfindingLocator
 ---@param destination MCP.PathfindingLocator?
+---@param options MCP.PathfindingOptions?
 ---@return MCP.PathfindingTravelNode[]
-function this:FindReachableTravelNodes(start, destination)
-    local startNode = self:FindNearestNode(start)
-    if not startNode then
-        return {}
-    end
-
-    local nodesByKey = {}
-    local nodes = table.new(0, 0)
-    local destinationNode = destination and self:FindNearestNode(destination) or nil
-    for sourceCellId, travelDestinations in pairs(self.travelDestinationsByCellId) do
-        for _, travelDestination in ipairs(travelDestinations) do
-            local position = travelDestination.doorPosition
-            local key = string.format("%s|%s|%.6f|%.6f|%.6f", sourceCellId, travelDestination.referenceId, position.x,
-                position.y, position.z)
-            local node = nodesByKey[key]
-            if not node then
-                local doorNode = self:FindNearestNodeByPosition(sourceCellId, position)
-                local path = doorNode and self:FindPathBetweenNodes(startNode, doorNode, { walkOnly = true }) or nil
-                if path then
-                    node = {
-                        referenceId = travelDestination.referenceId,
-                        kind = travelDestination.kind,
-                        sourceCellId = sourceCellId,
-                        position = CopyPosition(position),
-                        destinations = table.new(1, 0),
-                        walkDistance = self:PathDistance(path),
-                        routeNodeCount = table.size(path.nodeIds),
-                    }
-                    nodesByKey[key] = node
-                    table.insert(nodes, node)
-                end
+---@return MCP.SearchMetadata
+function this:FindReachableTravelNodes(start, destination, options)
+    options = options or {}
+    local budget = options.budget or budgets.new(self.searchLimits, self.clock)
+    local groups, byKey, targets = {}, {}, {}
+    for sourceCellId, destinations in pairs(self.travelDestinationsByCellId) do
+        if not budget:Work() then break end
+        for _, snapshot in ipairs(destinations) do
+            if not budget:Work() then break end
+            local position = snapshot.doorPosition
+            local key = string.format("%s|%s|%.6f|%.6f|%.6f", sourceCellId, snapshot.referenceId,
+                position.x, position.y, position.z)
+            local group = byKey[key]
+            if not group then
+                local door = self:FindNearestNodeByPosition(sourceCellId, position, budget)
+                group = { door = door, snapshot = snapshot, snapshots = {} }
+                byKey[key] = group
+                groups[#groups + 1] = group
+                if door then targets[door.id] = true end
             end
-            if node then
-                local markerNode = self:FindNearestNodeByPosition(travelDestination.destinationCellId,
-                    travelDestination.markerPosition)
-                local targetRelation = nil
-                if destination then
-                    if not destinationNode or not markerNode then
-                        targetRelation = "unknown"
-                    elseif self:FindPathBetweenNodes(markerNode, destinationNode, { walkOnly = true }) then
-                        targetRelation = "known_route"
-                    else
-                        targetRelation = "no_known_route"
-                    end
-                end
-                table.insert(node.destinations, {
-                    cellId = travelDestination.destinationCellName,
-                    markerPosition = CopyPosition(travelDestination.markerPosition),
-                    targetRelation = targetRelation,
-                })
+            group.snapshots[#group.snapshots + 1] = snapshot
+        end
+    end
+    local nodes = {}
+    if #groups == 0 or budget.limited then
+        return nodes, { complete = not budget.limited, reason = budget.limited and "search_limit" or nil }
+    end
+    local startNode = self:FindNearestNode(start, options.nearestWeights, budget)
+    if not startNode then return nodes, { complete = not budget.limited, reason = budget.limited and "search_limit" or nil } end
+    local markers, reverseTargets, groupsByDoor = {}, {}, {}
+    local function Publish(group, record)
+        local snapshot = group.snapshot
+        local node = { referenceId = snapshot.referenceId, kind = snapshot.kind, sourceCellId = snapshot.sourceCellId,
+            position = CopyPosition(snapshot.doorPosition), walkDistance = record.distance, routeNodeCount = record.count,
+            destinations = {} }
+        nodes[#nodes + 1] = node
+        for _, observed in ipairs(group.snapshots) do
+            if not budget:Work() then break end
+            local marker = destination and self:FindNearestNodeByPosition(observed.destinationCellId, observed.markerPosition, budget)
+            local output = { cellId = observed.destinationCellName, markerPosition = CopyPosition(observed.markerPosition),
+                targetRelation = destination and "unknown" or nil }
+            node.destinations[#node.destinations + 1] = output
+            if marker then
+                reverseTargets[marker.id] = true
+                markers[#markers + 1] = { node = marker, output = output }
             end
         end
     end
-    table.sort(nodes, function(first, second)
-        return first.walkDistance < second.walkDistance
-    end)
-    return nodes
+    for _, group in ipairs(groups) do
+        if not budget:Work() then break end
+        if group.door then
+            groupsByDoor[group.door.id] = groupsByDoor[group.door.id] or {}
+            table.insert(groupsByDoor[group.door.id], group)
+        end
+    end
+    local complete = true
+    if #groups == 1 then
+        local door = groups[1].door
+        local path = door and self:FindPathBetweenNodes(startNode, door, { walkOnly = true, budget = budget,
+            horizontalWeight = options.horizontalWeight, verticalWeight = options.verticalWeight,
+            waterWeight = options.waterWeight, waterWalking = options.waterWalking, waterWalkingWeight = options.waterWalkingWeight })
+        local distance = path and self:PathDistance(path, budget)
+        if path and distance then Publish(groups[1], { distance = distance, count = #path.nodeIds }) end
+        complete = not budget.limited
+    elseif table.size(targets) > 0 then
+        local ignored
+        ignored, complete = self:WalkTree(startNode, targets, options, budget, false, function(nodeId, record)
+            for _, group in ipairs(groupsByDoor[nodeId] or {}) do
+                if not budget:Work() then break end
+                Publish(group, record)
+            end
+        end)
+    end
+    local destinationNode = destination and self:FindNearestNode(destination, options.nearestWeights, budget)
+    if destinationNode and #markers > 0 and not budget.limited then
+        local reachable, reverseComplete
+        if #markers == 1 then
+            local path = self:FindPathBetweenNodes(markers[1].node, destinationNode, { walkOnly = true, budget = budget })
+            reachable = path and { [markers[1].node.id] = true } or {}
+            reverseComplete = not budget.limited
+        else
+            reachable, reverseComplete = self:WalkTree(destinationNode, reverseTargets, options, budget, true)
+        end
+        complete = complete and reverseComplete
+        for _, marker in ipairs(markers) do
+            marker.output.targetRelation = reachable[marker.node.id] and "known_route"
+                or (reverseComplete and "no_known_route" or "unknown")
+        end
+    end
+    table.sort(nodes, function(first, second) return first.walkDistance < second.walkDistance end)
+    complete = complete and not budget.limited
+    return nodes, { complete = complete, reason = not complete and "search_limit" or nil }
+end
+
+--- Share one walk-only tree across candidate attachments; never reconstruct candidate paths.
+--- Reverse adjacency is built from actual outgoing edges, preserving directed/blocked semantics.
+function this:WalkTree(startNode, targets, options, budget, reverse, onTarget)
+    local adjacency = self.edgeIdByNeighborId
+    if reverse then
+        adjacency = {}
+        for fromId, neighbors in pairs(self.edgeIdByNeighborId) do
+            if not budget:Work() then return {}, false end
+            for toId, edgeId in pairs(neighbors) do
+                if not budget:Work() then return {}, false end
+                local edge = self.edges[edgeId]
+                if edge and not edge.blocked and edge.kind == edgeKind.walk then
+                    adjacency[toId] = adjacency[toId] or {}
+                    adjacency[toId][fromId] = edgeId
+                end
+            end
+        end
+    end
+    local open, best, settled = {}, { [startNode.id] = { cost = 0, distance = 0, count = 1 } }, {}
+    local remaining = table.size(targets)
+    self:PushOpenEntry(open, { nodeId = startNode.id, score = 0 })
+    while #open > 0 do
+        if not budget:Work() then return settled, false end
+        local current = self:PopOpenEntry(open).nodeId
+        if not settled[current] then
+            if not budget:Expand() then return settled, false end
+            local record = best[current]
+            settled[current] = record
+            if targets[current] then
+                if onTarget then onTarget(current, record) end
+                remaining = remaining - 1
+                if remaining == 0 then return settled, true end
+            end
+            for neighborId, edgeId in pairs(adjacency[current] or {}) do
+                if not budget:Work() then return settled, false end
+                local edge = self.edges[edgeId]
+                if edge and not edge.blocked and edge.kind == edgeKind.walk and not settled[neighborId] then
+                    local cost = record.cost + self:EdgeCost(edge, options)
+                    if not best[neighborId] or cost < best[neighborId].cost then
+                        best[neighborId] = { cost = cost, distance = record.distance + math.sqrt(
+                            edge.horizontalDistance ^ 2 + edge.verticalDistance ^ 2), count = record.count + 1 }
+                        self:PushOpenEntry(open, { nodeId = neighborId, score = cost })
+                    end
+                end
+            end
+        end
+    end
+    return settled, true
 end
 
 --- Register cell activation updates and retain the callback for server shutdown.
