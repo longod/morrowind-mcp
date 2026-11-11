@@ -250,6 +250,33 @@ local function OnModConfigReady(e)
                 table = config.development,
             }),
         })
+        local navigationVisualizer = dev:createCategory({
+            label = "Navigation Visualizer",
+            description = "Requires Debug Mode at startup. Display changes apply without restarting.",
+        })
+        local displayItems = {
+            { id = "walkEnabled", label = "Walk Edges", description = "Ordinary connections between pathgrid nodes, including cell-border connections." },
+            { id = "waterEnabled", label = "Water Edges", description = "Pathfinding graph connections classified as water." },
+            { id = "blockedEnabled", label = "Blocked Edges", description = "Pathfinding graph connections marked as blocked." },
+            { id = "travelEnabled", label = "Door Connections", description = "Connections from pathgrid nodes to travel doors." },
+            { id = "nodeEnabled", label = "Nodes", description = "Pathgrid node markers." },
+            { id = "travelDoorEnabled", label = "Door Positions", description = "Travel door position markers." },
+            { id = "terrainEnabled", label = "Terrain Grid", description = "Walkable terrain grid with green interior edges and white cell borders." },
+        }
+        for _, item in ipairs(displayItems) do
+            local id = item.id
+            navigationVisualizer:createOnOffButton({
+                label = item.label,
+                description = item.description,
+                variable = mwse.mcm.createTableVariable({
+                    id = id,
+                    table = config.development.navigationVisualizer,
+                }),
+                callback = function(self)
+                    event.trigger(settings.navigationVisualizerChangedEvent, { [id] = self.variable.value })
+                end,
+            })
+        end
         -- createLogLevelOptions happens error when at the required.
         dev:createDropdown({
             label = "Logging Level",
@@ -298,6 +325,7 @@ local function OnModConfigReady(e)
                 id = "debug",
                 table = config.development,
             }),
+            restartRequired = true,
         })
     end
 end

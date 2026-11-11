@@ -6,10 +6,18 @@ local this = {}
 
 ---@alias MCP.NavigationVisualizerColor MCP.VisualizationColor
 
----@class MCP.NavigationVisualizerOptions
+---@class MCP.NavigationVisualizerDisplayOptions
+---@field walkEnabled boolean
+---@field waterEnabled boolean
+---@field blockedEnabled boolean
+---@field travelEnabled boolean
+---@field nodeEnabled boolean
+---@field travelDoorEnabled boolean
+---@field terrainEnabled boolean
+
+---@class MCP.NavigationVisualizerOptions : MCP.NavigationVisualizerDisplayOptions
 ---@field enabled boolean
 ---@field graphEnabled boolean
----@field terrainEnabled boolean
 ---@field depthTest boolean
 ---@field graphWidth number
 ---@field graphOffset number
@@ -23,6 +31,7 @@ local this = {}
 ---@field travelDoorColor MCP.NavigationVisualizerColor
 ---@field waterColor MCP.NavigationVisualizerColor
 ---@field terrainColor MCP.NavigationVisualizerColor
+---@field terrainBorderColor MCP.NavigationVisualizerColor
 
 ---@class MCP.NavigationVisualizer
 ---@field logger mwseLogger
@@ -52,10 +61,19 @@ local this = {}
 ---@field SetEnabled fun(self: MCP.NavigationVisualizer, enabled: boolean)
 ---@field SetGraphEnabled fun(self: MCP.NavigationVisualizer, enabled: boolean)
 ---@field SetTerrainEnabled fun(self: MCP.NavigationVisualizer, enabled: boolean)
+---@field SetDisplayOptions fun(self: MCP.NavigationVisualizer, options: table<string, boolean>)
+
+local graphDisplayOptions = { "walkEnabled", "waterEnabled", "blockedEnabled", "travelEnabled", "nodeEnabled", "travelDoorEnabled" }
 
 local defaultOptions = {
     enabled = true,
     graphEnabled = true,
+    walkEnabled = true,
+    waterEnabled = true,
+    blockedEnabled = true,
+    travelEnabled = true,
+    nodeEnabled = true,
+    travelDoorEnabled = true,
     terrainEnabled = true,
     depthTest = true,
     graphWidth = 4,
@@ -70,7 +88,20 @@ local defaultOptions = {
     travelDoorColor = { r = 255, g = 64, b = 224, a = 255 },
     waterColor = { r = 72, g = 128, b = 255, a = 255 },
     terrainColor = { r = 72, g = 255, b = 128, a = 255 },
+    terrainBorderColor = { r = 255, g = 255, b = 255, a = 255 },
 }
+
+--- Keep the aggregate graph layer empty when every graph display item is disabled.
+---@param options table<string, any>
+---@return boolean
+local function HasGraphDisplayItems(options)
+    for _, key in ipairs(graphDisplayOptions) do
+        if options[key] then
+            return true
+        end
+    end
+    return false
+end
 
 --- Return graph cells affected by a source-cell change, including every directly connected neighbor.
 --- The graph stores adjacency by node, which avoids a full edge-table scan when scheduling a refresh.
@@ -100,7 +131,7 @@ function this.GetGraphRefreshCellIds(pathfinding, cellId)
 end
 
 --- Merge persisted scalar settings with complete render defaults, including colors not exposed in the config file.
----@param options MCP.NavigationVisualizerOptions?
+---@param options MCP.NavigationVisualizerOptions|MCP.NavigationVisualizerDisplayOptions|nil
 ---@return MCP.NavigationVisualizerOptions
 local function MergeOptions(options)
     local merged = {}
@@ -110,13 +141,14 @@ local function MergeOptions(options)
     for key, value in pairs(options or {}) do
         merged[key] = value
     end
+    merged.graphEnabled = merged.graphEnabled and HasGraphDisplayItems(merged)
     return merged
 end
 
 --- Create a debug-only visualizer that never owns or mutates navigation source data.
 ---@param pathfinding MCP.Pathfinding
 ---@param terrainGridManager MCP.TerrainGridManager
----@param options MCP.NavigationVisualizerOptions?
+---@param options MCP.NavigationVisualizerOptions|MCP.NavigationVisualizerDisplayOptions|nil
 ---@return MCP.NavigationVisualizer
 function this.new(pathfinding, terrainGridManager, options)
     local instance = {
@@ -235,19 +267,26 @@ local function BuildGraphMeshes(self, cellId, activeCellIds)
                 elseif edge.surface == self.pathfinding.edgeSurface.water then
                     key, color = "water", self.options.waterColor
                 end
-                table.insert(ribbonsByKind[key], { from = from.position, to = destination.position, color = color })
+                if self.options[key .. "Enabled"] then
+                    table.insert(ribbonsByKind[key], { from = from.position, to = destination.position, color = color })
+                end
             end
         end
     end
     for _, travelDestination in ipairs(self.pathfinding.travelDestinationsByCellId[cellId] or {}) do
-        local sourceNode = self.pathfinding:FindNearestNodeByPosition(cellId, travelDestination.doorPosition)
+        local sourceNode = (self.options.travelEnabled or self.options.travelDoorEnabled)
+            and self.pathfinding:FindNearestNodeByPosition(cellId, travelDestination.doorPosition)
         if sourceNode then
-            table.insert(ribbonsByKind.travel, {
-                from = sourceNode.position,
-                to = travelDestination.doorPosition,
-                color = self.options.travelColor,
-            })
-            table.insert(travelDoorPoints, travelDestination.doorPosition)
+            if self.options.travelEnabled then
+                table.insert(ribbonsByKind.travel, {
+                    from = sourceNode.position,
+                    to = travelDestination.doorPosition,
+                    color = self.options.travelColor,
+                })
+            end
+            if self.options.travelDoorEnabled then
+                table.insert(travelDoorPoints, travelDestination.doorPosition)
+            end
         end
     end
     local meshes = {}
@@ -348,9 +387,11 @@ local function RefreshGraphCell(self, cellId, activeCellIds)
     if travelDoorShape then
         root:attachChild(travelDoorShape)
     end
-    local pointShape = CreateShape(self, "MorrowindMCP:Graph:" .. cellId .. ":points", BuildGraphPointMesh(self, cellId))
-    if pointShape then
-        root:attachChild(pointShape)
+    if self.options.nodeEnabled then
+        local pointShape = CreateShape(self, "MorrowindMCP:Graph:" .. cellId .. ":points", BuildGraphPointMesh(self, cellId))
+        if pointShape then
+            root:attachChild(pointShape)
+        end
     end
     self.graphRoot:attachChild(root)
     self.graphRoots[cellId] = root
@@ -366,7 +407,8 @@ local function RefreshTerrainCell(self, cellId)
     self.terrainShapes[cellId] = nil
     local grid = self.terrainGridManager.grids[cellId]
     if grid and self.terrainGridManager.activeCellIds[cellId] and self.options.terrainEnabled and self.terrainRoot then
-        local mesh = meshBuilder.BuildWalkableGridRibbonBatch(grid, self.options.terrainColor, self.options.terrainOffset, self.options.terrainWidth)
+        local mesh = meshBuilder.BuildWalkableGridRibbonBatch(grid, self.options.terrainColor, self.options.terrainOffset,
+            self.options.terrainWidth, self.options.terrainBorderColor)
         local shape = CreateShape(self, "MorrowindMCP:Terrain:" .. cellId, mesh)
         if shape then
             self.terrainRoot:attachChild(shape)
@@ -478,7 +520,33 @@ function this:SetTerrainEnabled(enabled)
     end
 end
 
---- Check for source changes at a bounded cadence instead of rebuilding every render frame.
+--- Apply changed MCM display items without overwriting unrelated debug-menu layer overrides.
+---@param options table<string, boolean>
+function this:SetDisplayOptions(options)
+    local graphChanged = false
+    for _, key in ipairs(graphDisplayOptions) do
+        if options[key] ~= nil and self.options[key] ~= options[key] then
+            self.options[key] = options[key]
+            graphChanged = true
+        end
+    end
+    local terrainChanged = options.terrainEnabled ~= nil and self.options.terrainEnabled ~= options.terrainEnabled
+    if terrainChanged then
+        self.options.terrainEnabled = options.terrainEnabled
+    end
+    if graphChanged then
+        self.options.graphEnabled = HasGraphDisplayItems(self.options)
+    end
+    if graphChanged and terrainChanged then
+        self:RequestRefresh()
+    elseif graphChanged then
+        self:RequestRefresh("graph")
+    elseif terrainChanged then
+        self:RequestRefresh("terrain")
+    end
+end
+
+--- Apply pending source or display changes on the next frame.
 ---@param self MCP.NavigationVisualizer
 function this:Tick()
     if self.refreshRequested then

@@ -11,6 +11,147 @@ function this.Test()
 
     unitwind:start("morrowind-mcp.navigation.visualizer")
 
+    local displayShapes = {
+        walkEnabled = "walk", waterEnabled = "water", blockedEnabled = "blocked", travelEnabled = "travel",
+        nodeEnabled = "points", travelDoorEnabled = "travelDoors", terrainEnabled = "terrain",
+    }
+
+    local function NewNode()
+        return {
+            children = {},
+            attachChild = function(self, child) table.insert(self.children, child) end,
+            detachChild = function(self, child)
+                for index, existing in ipairs(self.children) do
+                    if existing == child then
+                        table.remove(self.children, index)
+                        break
+                    end
+                end
+            end,
+            detachAllChildren = function(self) self.children = {} end,
+            update = function() end,
+        }
+    end
+
+    local function CreateRenderFixture()
+        local graph = {
+            nodes = {
+                [1] = { cellId = "source", position = { x = 0, y = 0, z = 0 } },
+                [2] = { cellId = "source", position = { x = 100, y = 0, z = 0 } },
+                [3] = { cellId = "source", position = { x = 0, y = 100, z = 0 } },
+                [4] = { cellId = "source", position = { x = 100, y = 100, z = 0 } },
+            },
+            edges = {
+                [1] = { fromId = 1, toId = 2, kind = "walk", surface = "ground" },
+                [2] = { fromId = 1, toId = 3, kind = "walk", surface = "water" },
+                [3] = { fromId = 1, toId = 4, kind = "walk", surface = "water", blocked = true },
+            },
+            nodeIdsByCellId = { source = { 1, 2, 3, 4 } },
+            edgeIdByNeighborId = { [1] = { [2] = 1, [3] = 2, [4] = 3 } },
+            edgeKind = { travel = "travel" },
+            edgeSurface = { water = "water" },
+            travelDestinationsByCellId = { source = { { doorPosition = { x = 50, y = 50, z = 0 } } } },
+            FindNearestNodeByPosition = function(self) return self.nodes[1] end,
+        }
+        local grid = require("morrowind-mcp.navigation.terrain.grid").new({
+            cellId = "source", gridX = 0, gridY = 0, originX = 0, originY = 0, interval = 100, width = 3, height = 3,
+        })
+        for row = 0, 2 do
+            for column = 0, 2 do
+                grid:SetSample(column, row, 0, 1)
+            end
+        end
+        local terrain = { grids = { source = grid }, activeCellIds = { source = true } }
+        unitwind:mock(niNode, "new", NewNode)
+        unitwind:mock(tes3, "game", { worldRoot = NewNode() })
+        unitwind:mock(tes3, "getActiveCells", function() return { {} } end)
+        unitwind:mock(require("morrowind-mcp.tes3.cell"), "GetIdentityKey", function() return "source" end)
+        return visualizerModule.new(graph, terrain), grid
+    end
+
+    local function GetRenderedShapes(visualizer)
+        local shapes = {}
+        local graphRoot = visualizer.graphRoots.source
+        for _, shape in ipairs(graphRoot and graphRoot.children or {}) do
+            shapes[shape.name] = true
+        end
+        if visualizer.terrainShapes.source then
+            shapes.terrain = true
+        end
+        return shapes
+    end
+
+    for option, shapeName in pairs(displayShapes) do
+        unitwind:test("Display option " .. option .. " hides only its own geometry and restores it", function()
+            local visualizer, grid = CreateRenderFixture()
+            visualizer:SetDisplayOptions({ [option] = false })
+            visualizer:Tick()
+            local shapes = GetRenderedShapes(visualizer)
+            for otherOption, otherShapeName in pairs(displayShapes) do
+                local name = otherShapeName == "terrain" and "terrain" or "MorrowindMCP:Graph:source:" .. otherShapeName
+                unitwind:expect(shapes[name] == true).toBe(otherOption ~= option)
+            end
+            visualizer:SetDisplayOptions({ [option] = true })
+            visualizer:Tick()
+            local name = shapeName == "terrain" and "terrain" or "MorrowindMCP:Graph:source:" .. shapeName
+            unitwind:expect(GetRenderedShapes(visualizer)[name]).toBe(true)
+            visualizer:Remove()
+            grid:Release()
+        end)
+    end
+
+    unitwind:test("All display items can be disabled and enabled after root cleanup", function()
+        local visualizer, grid = CreateRenderFixture()
+        visualizer:Tick()
+        local worldRoot = assert(visualizer.parent)
+        local options = {}
+        for key in pairs(displayShapes) do
+            options[key] = false
+        end
+        visualizer:SetDisplayOptions(options)
+        visualizer:Tick()
+        unitwind:expect(visualizer.root == nil).toBe(true)
+        unitwind:expect(table.size(worldRoot.children)).toBe(0)
+        for key in pairs(displayShapes) do
+            options[key] = true
+        end
+        visualizer:SetDisplayOptions(options)
+        visualizer:Tick()
+        unitwind:expect(table.size(worldRoot.children)).toBe(1)
+        unitwind:expect(table.size(GetRenderedShapes(visualizer))).toBe(7)
+        visualizer:Remove()
+        grid:Release()
+    end)
+
+    unitwind:test("Unchanged display options do not refresh or override debug-menu layers", function()
+        local graph = {} ---@cast graph MCP.Pathfinding
+        local terrain = {} ---@cast terrain MCP.TerrainGridManager
+        local visualizer = visualizerModule.new(graph, terrain)
+        visualizer:SetGraphEnabled(false)
+        visualizer.refreshRequested = false
+        visualizer.graphRefreshRequested = false
+        visualizer.terrainRefreshAll = false
+        visualizer:SetDisplayOptions({ walkEnabled = true, terrainEnabled = true })
+        unitwind:expect(visualizer.refreshRequested).toBe(false)
+        unitwind:expect(visualizer.options.graphEnabled).toBe(false)
+        visualizer:SetDisplayOptions({ terrainEnabled = false })
+        unitwind:expect(visualizer.options.graphEnabled).toBe(false)
+        unitwind:expect(visualizer.graphRefreshRequested).toBe(false)
+        unitwind:expect(visualizer.terrainRefreshAll).toBe(true)
+    end)
+
+    unitwind:test("Partial legacy options retain enabled display defaults and white terrain borders", function()
+        local visualizer = visualizerModule.new({}, {}, { graphEnabled = false }) ---@diagnostic disable-line: missing-fields
+        for key in pairs(displayShapes) do
+            unitwind:expect(visualizer.options[key]).toBe(true)
+        end
+        unitwind:expect(visualizer.options.graphEnabled).toBe(false)
+        unitwind:expect(visualizer.options.terrainBorderColor.r).toBe(255)
+        unitwind:expect(visualizer.options.terrainBorderColor.g).toBe(255)
+        unitwind:expect(visualizer.options.terrainBorderColor.b).toBe(255)
+        unitwind:expect(visualizer.options.terrainBorderColor.a).toBe(255)
+    end)
+
     unitwind:test("Layer toggles request one deferred refresh", function()
         local graph = { edges = {}, nodes = {} } ---@cast graph MCP.Pathfinding
         local terrain = { grids = {} } ---@cast terrain MCP.TerrainGridManager

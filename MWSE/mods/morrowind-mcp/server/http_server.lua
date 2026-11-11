@@ -155,6 +155,7 @@ end
 ---@field loadedCallback fun(e : loadedEventData)?
 ---@field debugKeyCallback fun(e : keyDownEventData)?
 ---@field debugNavigationKeyCallback fun(e : keyDownEventData)?
+---@field navigationVisualizerChangedCallback fun(e: table<string, boolean>)?
 ---@field hostname string
 ---@field port integer
 ---@field httpHeaders table<string, string> must headers
@@ -235,8 +236,14 @@ end
 --- Create the debug-only navigation visualizer when development debugging is enabled.
 ---@param self MCP.MwseHttpServer
 function this:CreateNavigationVisualizer()
-    if config.development.debug then
-        self.visualizer = visualizerModule.new(self.pathfinding, self.terrainGridManager)
+    if config.development.debug and not self.visualizer then
+        self.visualizer = visualizerModule.new(self.pathfinding, self.terrainGridManager, config.development.navigationVisualizer)
+        self.navigationVisualizerChangedCallback = function(options)
+            if self.visualizer then
+                self.visualizer:SetDisplayOptions(options)
+            end
+        end
+        event.register(settings.navigationVisualizerChangedEvent, self.navigationVisualizerChangedCallback)
     end
 end
 
@@ -256,6 +263,10 @@ end
 --- Detach and release the optional debug-only navigation visualizer.
 ---@param self MCP.MwseHttpServer
 function this:ReleaseNavigationVisualizer()
+    if self.navigationVisualizerChangedCallback then
+        event.unregister(settings.navigationVisualizerChangedEvent, self.navigationVisualizerChangedCallback)
+        self.navigationVisualizerChangedCallback = nil
+    end
     if self.visualizer then
         self.visualizer:Remove()
         self.visualizer = nil

@@ -98,10 +98,12 @@ end
 ---@param color MCP.VisualizationColor
 ---@param zOffset number?
 ---@param width number?
+---@param borderColor MCP.VisualizationColor?
 ---@return MCP.VisualizationMesh mesh
-function this.BuildWalkableGridRibbonBatch(grid, color, zOffset, width)
+function this.BuildWalkableGridRibbonBatch(grid, color, zOffset, width, borderColor)
     local maxRibbonCount = grid.width * (grid.height - 1) + grid.height * (grid.width - 1)
     local ribbons = table.new(maxRibbonCount, 0)
+    local boundaryColor = borderColor or color
     for row = 0, grid.height - 1 do
         for column = 0, grid.width - 1 do
             local fromIndex = grid:Index(column, row)
@@ -111,7 +113,7 @@ function this.BuildWalkableGridRibbonBatch(grid, color, zOffset, width)
                     table.insert(ribbons, {
                         from = grid:WorldPosition(fromIndex),
                         to = grid:WorldPosition(rightIndex),
-                        color = color,
+                        color = (row == 0 or row == grid.height - 1) and boundaryColor or color,
                     })
                 end
                 local northIndex = grid:Index(column, row + 1)
@@ -119,7 +121,7 @@ function this.BuildWalkableGridRibbonBatch(grid, color, zOffset, width)
                     table.insert(ribbons, {
                         from = grid:WorldPosition(fromIndex),
                         to = grid:WorldPosition(northIndex),
-                        color = color,
+                        color = (column == 0 or column == grid.width - 1) and boundaryColor or color,
                     })
                 end
             end

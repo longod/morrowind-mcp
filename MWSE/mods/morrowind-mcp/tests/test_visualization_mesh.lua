@@ -62,6 +62,50 @@ function this.Test()
         unitwind:expect(mesh.vertices[1].z).toBe(15)
     end)
 
+    unitwind:test("BuildWalkableGridRibbonBatch colors only perimeter edges in both directions", function()
+        local grid = require("morrowind-mcp.navigation.terrain.grid").new({
+            cellId = "exterior:0:0", gridX = 0, gridY = 0,
+            originX = 0, originY = 0, width = 4, height = 3, interval = 100,
+        })
+        for row = 0, grid.height - 1 do
+            for column = 0, grid.width - 1 do
+                grid:SetSample(column, row, 10, 1)
+            end
+        end
+        local interiorColor = { r = 72, g = 255, b = 128, a = 255 }
+        local borderColor = { r = 255, g = 255, b = 255, a = 255 }
+        local mesh = visualizationMesh.BuildWalkableGridRibbonBatch(grid, interiorColor, 5, 4, borderColor)
+        local borderCount, interiorCount = 0, 0
+        unitwind:expect(table.size(mesh.triangles)).toBe(34)
+        for triangleIndex = 1, table.size(mesh.triangles), 2 do
+            local first = mesh.triangles[triangleIndex]
+            local second = mesh.triangles[triangleIndex + 1]
+            local fromLeft = mesh.vertices[first[1] + 1]
+            local fromRight = mesh.vertices[first[2] + 1]
+            local toRight = mesh.vertices[first[3] + 1]
+            local toLeft = mesh.vertices[second[3] + 1]
+            local fromX, fromY = (fromLeft.x + fromRight.x) / 2, (fromLeft.y + fromRight.y) / 2
+            local toX, toY = (toLeft.x + toRight.x) / 2, (toLeft.y + toRight.y) / 2
+            local isBorder = (fromY == toY and (fromY == 0 or fromY == 200))
+                or (fromX == toX and (fromX == 0 or fromX == 300))
+            local expectedColor = isBorder and borderColor or interiorColor
+            if isBorder then
+                borderCount = borderCount + 1
+            else
+                interiorCount = interiorCount + 1
+            end
+            for _, triangle in ipairs({ first, second }) do
+                for _, vertexIndex in ipairs(triangle) do
+                    unitwind:expect(mesh.colors[vertexIndex + 1]).toBe(expectedColor)
+                    unitwind:expect(mesh.vertices[vertexIndex + 1].z).toBe(15)
+                end
+            end
+        end
+        unitwind:expect(borderCount).toBe(10)
+        unitwind:expect(interiorCount).toBe(7)
+        grid:Release()
+    end)
+
     unitwind:test("IndexSharedVertices preserves triangles while reusing matching vertices", function()
         local mesh = visualizationMesh.IndexSharedVertices({
             vertices = {
