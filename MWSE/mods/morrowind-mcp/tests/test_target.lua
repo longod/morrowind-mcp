@@ -70,13 +70,13 @@ local function WithTargetMocks(callback)
             end,
         }
     end
-    ---@diagnostic disable: missing-fields, assign-type-mismatch
+    ---@diagnostic disable-next-line: missing-fields
     tes3.worldController = {
+        ---@diagnostic disable-next-line: missing-fields
         menuController = {
             inputController = inputController,
         },
     }
-    ---@diagnostic enable: missing-fields, assign-type-mismatch
     package.loaded["morrowind-mcp.util.target"] = nil
 
     local ok, message = pcall(function()

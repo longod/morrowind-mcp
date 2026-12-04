@@ -1,6 +1,4 @@
 local this = {}
----@diagnostic disable: missing-fields
-
 ---@return MCP.UnitWindResult
 function this.Test()
     local unitwind = require("unitwind").new({
@@ -118,6 +116,7 @@ function this.Test()
         unitwind:expect(cachedDocument).toBe(firstDocument)
         unitwind:expect(cachedDocument.data.powers[1].available).toBe(false)
 
+        ---@diagnostic disable-next-line: missing-fields
         module:OnPowerRecharged({ reference = playerReference, mobile = mobilePlayer, power = power })
         local refreshedDocument = ReadDocument(module)
         unitwind:expect(refreshedDocument.data.powers[1].used).toBe(false)
@@ -136,15 +135,21 @@ function this.Test()
 
         local module, resource = CreateModule()
         ReadDocument(module)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnSpellCasted({ caster = {}, source = power })
+        ---@diagnostic disable-next-line: missing-fields
         module:OnSpellCasted({ caster = playerReference, source = Spell("spell", "Spell", tes3.spellType.spell) })
+        ---@diagnostic disable-next-line: missing-fields
         module:OnPowerRecharged({ reference = {} })
         unitwind:expect(module.entry.cache.dirty).toBe(false)
 
+        ---@diagnostic disable-next-line: missing-fields
         module:OnSpellCasted({ caster = playerReference, source = power })
         unitwind:expect(module.entry.cache.dirty).toBe(true)
         local publishCount = resource.publishCount
+        ---@diagnostic disable-next-line: missing-fields
         module:OnPowerRecharged({ mobile = mobilePlayer, power = power })
+        ---@diagnostic disable-next-line: missing-fields
         module:OnMagicMenuActivated({})
         unitwind:expect(resource.publishCount).toBe(publishCount)
     end)
@@ -171,6 +176,7 @@ function this.Test()
 
         local module = CreateModule()
         ReadDocument(module)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnSpellCreated({})
         unitwind:expect(module.entry.cache.dirty).toBe(true)
     end)
@@ -184,6 +190,7 @@ function this.Test()
 
         local module = CreateModule()
         ReadDocument(module)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnMagicMenuActivated({})
         unitwind:expect(module.entry.cache.dirty).toBe(true)
     end)

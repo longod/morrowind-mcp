@@ -1,6 +1,4 @@
 local this = {}
----@diagnostic disable: missing-fields
-
 ---@return MCP.UnitWindResult
 function this.Test()
     local unitwind = require("unitwind").new({ enabled = true, highlight = false })
@@ -65,6 +63,7 @@ function this.Test()
         unitwind:mock(datetime, "InGameNow", function() return { year = 427, month = 8, day = 16, hour = 13.5 } end)
 
         local module = CreateModule()
+        ---@diagnostic disable-next-line: missing-fields
         module:OnLoaded({ newGame = false })
         local firstDocument = ReadDocument(module)
         local firstCell = firstDocument.data.cells[1]
@@ -76,6 +75,7 @@ function this.Test()
         unitwind:expect(firstCell.first_observed_at.in_game_time_text).toBe("3E 427-08-16 13:30")
 
         tes3.dataHandler.currentCell = seydaNeen
+        ---@diagnostic disable-next-line: missing-fields
         module:OnLoaded({ newGame = false })
         local secondDocument = ReadDocument(module)
         unitwind:expect(secondDocument.data.cell_count).toBe(1)
@@ -92,9 +92,13 @@ function this.Test()
         unitwind:mock(datetime, "InGameNow", function() return { year = 427, month = 8, day = 16, hour = 13.5 } end)
 
         local module = CreateModule()
+        ---@diagnostic disable-next-line: missing-fields
         module:OnLoaded({})
+        ---@diagnostic disable-next-line: missing-fields
         module:OnCellChanged({ cell = seydaNeen })
+        ---@diagnostic disable-next-line: missing-fields
         module:OnCellChanged({ cell = balmora })
+        ---@diagnostic disable-next-line: missing-fields
         module:OnCellChanged({ cell = forbiddenInn })
         local documentValue = ReadDocument(module)
         local cells = documentValue.data.cells
@@ -124,8 +128,11 @@ function this.Test()
         unitwind:mock(datetime, "InGameNow", function() return { year = 427, month = 8, day = 16, hour = 13.5 } end)
 
         local module = CreateModule()
+        ---@diagnostic disable-next-line: missing-fields
         module:OnLoaded({})
+        ---@diagnostic disable-next-line: missing-fields
         module:OnCellChanged({ cell = east })
+        ---@diagnostic disable-next-line: missing-fields
         module:OnCellChanged({ cell = west })
         local cells = ReadDocument(module).data.cells
 
@@ -142,6 +149,7 @@ function this.Test()
         unitwind:mock(event, "register", function(eventId, callback) registered[eventId] = true end)
         unitwind:mock(event, "unregister", function(eventId, callback) unregistered[eventId] = true end)
         local module = CreateModule()
+        ---@diagnostic disable-next-line: missing-fields
         module:OnCellChanged({})
         module:RegisterEvent()
         module:UnregisterEvent()

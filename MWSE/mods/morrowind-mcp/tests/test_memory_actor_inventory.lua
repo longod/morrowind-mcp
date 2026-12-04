@@ -1,6 +1,4 @@
 local this = {}
----@diagnostic disable: missing-fields
-
 ---@return MCP.UnitWindResult
 function this.Test()
     local unitwind = require("unitwind").new({
@@ -47,12 +45,14 @@ function this.Test()
                 reference_id = "merchant_ref",
             }),
         }
+        ---@diagnostic disable-next-line: missing-fields
         local module = {
             observedActors = { merchant = observedActor },
             entries = jsonrpc.array(),
             published = true,
             resource = resource,
             actorCaptureCount = nil,
+            ---@diagnostic disable-next-line: missing-fields
             manager = { GetScope = function() return document.Scope(1) end },
             CaptureActorSnapshot = function(self, actor)
                 self.actorCaptureCount = (self.actorCaptureCount or 0) + 1

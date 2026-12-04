@@ -1,6 +1,4 @@
 local this = {}
----@diagnostic disable: missing-fields
-
 ---@return MCP.UnitWindResult
 function this.Test()
     local unitwind = require("unitwind").new({ enabled = true, highlight = false })
@@ -24,8 +22,11 @@ function this.Test()
 
     unitwind:test("GetIdentityKey rejects unavailable cells and exterior cells without a grid", function()
         unitwind:expect(cellutil.GetIdentityKey(nil)).toBe(nil)
+        ---@diagnostic disable-next-line: missing-fields
         unitwind:expect(cellutil.GetIdentityKey({ isInterior = true })).toBe(nil)
+        ---@diagnostic disable-next-line: missing-fields
         unitwind:expect(cellutil.GetIdentityKey({ id = "West Gash", isInterior = false, gridX = 0 })).toBe(nil)
+        ---@diagnostic disable-next-line: missing-fields
         unitwind:expect(cellutil.GetIdentityKey({ id = "West Gash", isInterior = false, gridY = 0 })).toBe(nil)
     end)
 
@@ -55,6 +56,7 @@ function this.Test()
             return nil
         end)
         local cached = cellutil.ResolveRouteLocator(nil, position, current, "terrain")
+        ---@cast cached -nil
         unitwind:expect(cached.cell).toBe(nil)
         unitwind:expect(cached.position).toBe(position)
         unitwind:expect(cellutil.ResolveRouteLocator("Interior", position, current, "terrain").cell).toBe(interior)
@@ -63,6 +65,7 @@ function this.Test()
 
     unitwind:test("GetNearbyActiveCells returns only the current interior cell", function()
         local interior = { id = "Balmora", isInterior = true }
+        ---@diagnostic disable-next-line: missing-fields
         local cells = cellutil.GetNearbyActiveCells(interior, { x = 0, y = 0 }, { interior })
 
         unitwind:expect(table.size(cells)).toBe(1)
@@ -74,6 +77,7 @@ function this.Test()
         local east = { id = "Ascadian Isles", isInterior = false, gridX = 11, gridY = 20 }
         local north = { id = "Ascadian Isles", isInterior = false, gridX = 10, gridY = 21 }
         local northEast = { id = "Ascadian Isles", isInterior = false, gridX = 11, gridY = 21 }
+        ---@diagnostic disable-next-line: missing-fields
         local cells = cellutil.GetNearbyActiveCells(current, {
             x = (10 + 0.9) * cellutil.exteriorCellSize,
             y = (20 + 0.9) * cellutil.exteriorCellSize,
@@ -88,6 +92,7 @@ function this.Test()
 
     unitwind:test("GetNearbyActiveCells returns the current exterior cell away from boundaries", function()
         local current = { id = "Ascadian Isles", isInterior = false, gridX = 10, gridY = 20 }
+        ---@diagnostic disable-next-line: missing-fields
         local cells = cellutil.GetNearbyActiveCells(current, {
             x = (10 + 0.5) * cellutil.exteriorCellSize,
             y = (20 + 0.5) * cellutil.exteriorCellSize,
@@ -102,6 +107,7 @@ function this.Test()
         local west = { id = "Ascadian Isles", isInterior = false, gridX = 9, gridY = 20 }
         local south = { id = "Ascadian Isles", isInterior = false, gridX = 10, gridY = 19 }
         local southWest = { id = "Ascadian Isles", isInterior = false, gridX = 9, gridY = 19 }
+        ---@diagnostic disable-next-line: missing-fields
         local cells = cellutil.GetNearbyActiveCells(current, {
             x = (10 + 0.1) * cellutil.exteriorCellSize,
             y = (20 + 0.1) * cellutil.exteriorCellSize,

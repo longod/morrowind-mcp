@@ -5,7 +5,17 @@ local enumname = require("morrowind-mcp.tes3.enumname")
 local iter = require("morrowind-mcp.tes3.iterator")
 local distanceutil = require("morrowind-mcp.util.distance")
 
----@diagnostic disable: need-check-nil, undefined-field
+--- Optional display fields vary between TES3 base object types.
+---@class MCP.TES3.SummaryBaseObject : tes3baseObject
+---@field name? string
+---@field isLocationMarker? boolean
+---@field mesh? string
+---@field scale? number
+
+--- Common item fields are defined on concrete item types rather than tes3item.
+---@class MCP.TES3.SummaryItem : tes3item
+---@field value? number
+---@field weight? number
 
 --- Request-scoped serializer for shallow exploration-oriented TES3 object output.
 ---@class MCP.TES3.ObjectSummarySerializer
@@ -221,9 +231,10 @@ end
 ---@return MCP.AnyMap?
 function this:ObjectSummary(value)
     local output = self:BaseObject(value)
-    if not output then
+    if not value or not output then
         return nil
     end
+    ---@cast value MCP.TES3.SummaryBaseObject
     output.name = value.name
     if self:IsStandard() then
         output.isLocationMarker = value.isLocationMarker == true or nil
@@ -237,7 +248,8 @@ end
 ---@return MCP.AnyMap?
 function this:ItemSummary(value)
     local output = self:ObjectSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
+        ---@cast value MCP.TES3.SummaryItem
         output.value = value.value
         output.weight = value.weight
     end
@@ -248,7 +260,7 @@ end
 ---@return MCP.AnyMap?
 function this:CellSummary(cell)
     local output = self:BaseObject(cell)
-    if not output then
+    if not cell or not output then
         return nil
     end
     output.displayName = cell.displayName
@@ -402,7 +414,7 @@ end
 ---@return MCP.AnyMap?
 function this:tes3container(value)
     local output = self:ObjectSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
         output.capacity = value.capacity
         output.organic = value.organic
         output.respawns = value.respawns
@@ -414,7 +426,7 @@ end
 ---@return MCP.AnyMap?
 function this:tes3creature(value)
     local output = self:ObjectSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
         output.level = value.level
         output.health = value.health
         output.magicka = value.magicka
@@ -429,23 +441,26 @@ function this:tes3creature(value)
     return self:Finish("tes3creature", output)
 end
 
----@param value tes3npc?
+---@param value tes3npc|tes3npcInstance|nil
 ---@return MCP.AnyMap?
 function this:tes3npc(value)
     local output = self:ObjectSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
         output.class = self:ObjectSummary(value.class)
         output.faction = self:ObjectSummary(value.faction)
         output.factionRank = value.factionRank
         output.race = self:ObjectSummary(value.race)
-        output.disposition = value.disposition
         output.isEssential = value.isEssential
-        output.isGuard = value.isGuard
         output.level = value.level
         output.reputation = value.reputation
         output.health = value.health
         output.magicka = value.magicka
         output.fatigue = value.fatigue
+        if value.isInstance then
+            ---@cast value tes3npcInstance
+            output.disposition = value.disposition
+            output.isGuard = value.isGuard
+        end
     end
     return self:Finish("tes3npc", output)
 end
@@ -454,7 +469,7 @@ end
 ---@return MCP.AnyMap?
 function this:tes3weapon(value)
     local output = self:ItemSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
         output.maxCondition = value.maxCondition
         output.type = enumname.weaponType(value.type)
         output.reach = value.reach
@@ -472,7 +487,7 @@ end
 ---@return MCP.AnyMap?
 function this:tes3armor(value)
     local output = self:ItemSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
         output.maxCondition = value.maxCondition
         output.armorRating = value.armorRating
         output.slot = enumname.armorSlot(value.slot)
@@ -484,7 +499,7 @@ end
 ---@return MCP.AnyMap?
 function this:tes3clothing(value)
     local output = self:ItemSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
         output.slot = enumname.clothingSlot(value.slot)
     end
     return self:Finish("tes3clothing", output)
@@ -518,7 +533,7 @@ end
 ---@return MCP.AnyMap?
 function this:ItemWithEffects(value)
     local output = self:ItemSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
         output.effects = iter.ForEachObject(value.effects, function(effect)
             return self:EffectSummary(effect)
         end)
@@ -543,7 +558,7 @@ end
 ---@return MCP.AnyMap?
 function this:tes3apparatus(value)
     local output = self:ItemSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
         output.quality = value.quality
         output.type = enumname.apparatusType(value.type)
     end
@@ -568,7 +583,7 @@ end
 ---@return MCP.AnyMap?
 function this:tes3book(value)
     local output = self:ItemSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
         output.type = enumname.bookType(value.type)
         output.skill = enumname.skill(value.skill)
     end
@@ -654,7 +669,7 @@ end
 ---@return MCP.AnyMap?
 function this:tes3leveledCreature(value)
     local output = self:ObjectSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
         output.calculateFromAllLevels = value.calculateFromAllLevels
         output.chanceForNothing = value.chanceForNothing
         output.count = value.count
@@ -666,7 +681,7 @@ end
 ---@return MCP.AnyMap?
 function this:tes3leveledItem(value)
     local output = self:ObjectSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
         output.calculateForEachItem = value.calculateForEachItem
         output.calculateFromAllLevels = value.calculateFromAllLevels
         output.chanceForNothing = value.chanceForNothing
@@ -679,7 +694,7 @@ end
 ---@return MCP.AnyMap?
 function this:tes3light(value)
     local output = self:ItemSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
         output.radius = value.radius
         output.time = value.time
     end
@@ -690,7 +705,7 @@ end
 ---@return MCP.AnyMap?
 function this:tes3lockpick(value)
     local output = self:ItemSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
         output.maxCondition = value.maxCondition
         output.quality = value.quality
     end
@@ -709,7 +724,7 @@ end
 ---@return MCP.AnyMap?
 function this:tes3misc(value)
     local output = self:ItemSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
         output.isGold = value.isGold
         output.isKey = value.isKey
         output.isSoulGem = value.isSoulGem
@@ -729,7 +744,7 @@ end
 ---@return MCP.AnyMap?
 function this:tes3probe(value)
     local output = self:ItemSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
         output.quality = value.quality
     end
     return self:Finish("tes3probe", output)
@@ -760,7 +775,7 @@ end
 ---@return MCP.AnyMap?
 function this:tes3repairTool(value)
     local output = self:ItemSummary(value)
-    if output and self:IsStandard() then
+    if value and output and self:IsStandard() then
         output.maxCondition = value.maxCondition
         output.quality = value.quality
     end

@@ -1,6 +1,4 @@
 local this = {}
----@diagnostic disable: missing-fields
-
 ---@return MCP.UnitWindResult
 function this.Test()
     local unitwind = require("unitwind").new({
@@ -123,6 +121,7 @@ function this.Test()
         unitwind:expect(cachedDocument.data.gold).toBe(12)
         unitwind:expect(resource.publishCount).toBe(1)
 
+        ---@diagnostic disable-next-line: missing-fields
         module:OnItemDropped({})
         unitwind:expect(module.inventoryEntry.cache.dirty).toBe(true)
         unitwind:expect(resource.publishCount).toBe(2)
@@ -162,40 +161,53 @@ function this.Test()
         local module, resource = CreateModule()
 
         MakeCacheClean(module)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnActivate({ activator = {} })
         unitwind:expect(module.inventoryEntry.cache.dirty).toBe(false)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnActivate({ activator = playerReference })
         unitwind:expect(module.inventoryEntry.cache.dirty).toBe(true)
 
         MakeCacheClean(module)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnEnchantChargeUse({ isCast = false, caster = playerReference, item = enchantedWeapon, itemData = weaponData })
         unitwind:expect(module.inventoryEntry.cache.dirty).toBe(false)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnEnchantChargeUse({ isCast = true, caster = {}, item = enchantedWeapon, itemData = weaponData })
         unitwind:expect(module.inventoryEntry.cache.dirty).toBe(false)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnEnchantChargeUse({ isCast = true, caster = playerReference, item = enchantedWeapon, itemData = weaponData })
         unitwind:expect(module.inventoryEntry.cache.dirty).toBe(true)
 
         MakeCacheClean(module)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnLockPick({ picker = playerMobile, tool = { objectType = tes3.objectType.apparatus }, toolItemData = lockpickData })
         unitwind:expect(module.inventoryEntry.cache.dirty).toBe(false)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnLockPick({ picker = playerMobile, tool = lockpick, toolItemData = lockpickData })
         unitwind:expect(module.inventoryEntry.cache.dirty).toBe(true)
 
         MakeCacheClean(module)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnTrapDisarm({ disarmer = playerMobile, tool = lockpick, toolItemData = lockpickData })
         unitwind:expect(module.inventoryEntry.cache.dirty).toBe(false)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnTrapDisarm({ disarmer = playerMobile, tool = probe, toolItemData = probeData })
         unitwind:expect(module.inventoryEntry.cache.dirty).toBe(true)
 
         MakeCacheClean(module)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnRepair({ repairer = playerMobile, roll = 50, chance = 50, item = armor, itemData = armorData, tool = repairTool, toolData = repairToolData })
         unitwind:expect(module.inventoryEntry.cache.dirty).toBe(false)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnRepair({ repairer = playerMobile, roll = 49, chance = 50, item = armor, itemData = armorData, tool = repairTool, toolData = repairToolData })
         unitwind:expect(module.inventoryEntry.cache.dirty).toBe(true)
 
         MakeCacheClean(module)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnEnchantedItemCreated({ enchanterReference = {} })
         unitwind:expect(module.inventoryEntry.cache.dirty).toBe(false)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnEnchantedItemCreated({ enchanterReference = playerReference })
         unitwind:expect(module.inventoryEntry.cache.dirty).toBe(true)
         unitwind:expect(resource.publishCount > 1).toBe(true)
@@ -208,15 +220,21 @@ function this.Test()
 
         local module, resource = CreateModule()
         MakeCacheClean(module)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnBarterOffer({ success = false })
+        ---@diagnostic disable-next-line: missing-fields
         module:OnPickpocket({ item = {} })
         unitwind:expect(module.inventoryEntry.cache.dirty).toBe(false)
 
+        ---@diagnostic disable-next-line: missing-fields
         module:OnPotionBrewed({})
         unitwind:expect(module.inventoryEntry.cache.dirty).toBe(true)
         local publishCount = resource.publishCount
+        ---@diagnostic disable-next-line: missing-fields
         module:OnPotionBrewed({})
+        ---@diagnostic disable-next-line: missing-fields
         module:OnPickpocket({ item = nil })
+        ---@diagnostic disable-next-line: missing-fields
         module:OnBarterOffer({ success = true })
         unitwind:expect(resource.publishCount).toBe(publishCount)
     end)

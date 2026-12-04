@@ -1,7 +1,5 @@
 local this = {}
 
----@diagnostic disable: need-check-nil, missing-fields
-
 ---@return MCP.UnitWindResult
 function this.Test()
     local unitwind = require("unitwind").new({ enabled = true, highlight = false })
@@ -64,6 +62,7 @@ function this.Test()
         }
 
         local result = serializerModule.new({ detailLevel = "minimal" }):Reference(reference)
+        ---@cast result -nil
 
         unitwind:expect(result.type).toBe("door")
         unitwind:expect(result.name).toBe("Wooden Door")
@@ -83,6 +82,7 @@ function this.Test()
         for _, level in ipairs({ "minimal", "standard", "full" }) do
             local serializer = serializerModule.new({ detailLevel = level })
             local result = serializer:tes3reference(reference)
+            ---@cast result -nil
             if level == "full" then
                 unitwind:expect(result.bounds.kind).toBe("scene_sphere")
                 unitwind:expect(result.bounds.center.z).toBe(30)
@@ -104,6 +104,7 @@ function this.Test()
         local reference = { mobile = { isValid = function() return true end,
             position = position, boundSize2D = { x = 40, y = 50 }, height = 128 } }
         local bounds = object.ActorCollisionBounds(reference)
+        ---@cast bounds -nil
         unitwind:expect(bounds.height).toBe(128)
         unitwind:expect(bounds.bound_size_2d.x).toBe(40)
         unitwind:expect(bounds.position.z).toBe(30)
@@ -155,6 +156,7 @@ function this.Test()
         }
 
         local result = serializerModule.new({ detailLevel = "standard" }):Reference(reference)
+        ---@cast result -nil
 
         unitwind:expect(result.lockState).toBe("locked")
         unitwind:expect(result.lockNode.locked).toBe(nil)
@@ -183,6 +185,7 @@ function this.Test()
         }
 
         local result = serializerModule.new({ detailLevel = "minimal" }):Reference(reference)
+        ---@cast result -nil
 
         unitwind:expect(result.destinationCellId).toBe("Seyda Neen")
         unitwind:expect(result.lockState).toBe("unlocked")
@@ -205,6 +208,7 @@ function this.Test()
         }
 
         local result = serializerModule.new({ detailLevel = "minimal" }):Reference(reference)
+        ---@cast result -nil
 
         unitwind:expect(result.lockState).toBe("locked")
         unitwind:expect(result.destinationCellId).toBe(nil)
@@ -218,6 +222,7 @@ function this.Test()
         }
 
         local result = serializerModule.new({ detailLevel = "minimal" }):Reference(reference)
+        ---@cast result -nil
 
         unitwind:expect(result.lockState).toBe(nil)
     end)
@@ -239,6 +244,7 @@ function this.Test()
         }
 
         local result = serializerModule.new({ detailLevel = "minimal" }):Reference(reference)
+        ---@cast result -nil
 
         unitwind:expect(table.size(result.actionFlags)).toBe(1)
         unitwind:expect(result.actionFlags[1]).toBe("doorOpening")
@@ -259,6 +265,7 @@ function this.Test()
         }
 
         local result = serializerModule.new({ detailLevel = "minimal" }):Reference(reference)
+        ---@cast result -nil
 
         unitwind:expect(result.actionFlags).toBe(nil)
     end)
@@ -278,6 +285,7 @@ function this.Test()
         }
 
         local result = serializerModule.new({ detailLevel = "minimal" }):Reference(reference)
+        ---@cast result -nil
 
         unitwind:expect(result.actionFlags).toBe(nil)
     end)
@@ -293,6 +301,7 @@ function this.Test()
         }
 
         local result = object.tes3reference(reference)
+        ---@cast result -nil
 
         unitwind:expect(result.lockNode.locked).toBe(true)
         unitwind:expect(result.itemData.count).toBe(1)
@@ -320,6 +329,7 @@ function this.Test()
         }
 
         local result = serializerModule.new({ detailLevel = "standard" }):tes3alchemy(alchemy)
+        ---@cast result -nil
 
         unitwind:expect(type(result.effects)).toBe("table")
         unitwind:expect(type(result.effects[1])).toBe("table")
@@ -342,6 +352,7 @@ function this.Test()
         }
 
         local result = serializerModule.new({ detailLevel = "standard" }):tes3ingredient(ingredient)
+        ---@cast result -nil
 
         unitwind:expect(type(result.effects)).toBe("table")
         unitwind:expect(result.effects[1].id).toBe(enumname.effect(tes3.effect.restoreHealth) or tes3.effect.restoreHealth)
@@ -362,8 +373,11 @@ function this.Test()
         local serializer = serializerModule.new({ detailLevel = "standard" })
 
         local weapon = serializer:tes3weapon(Item(tes3.objectType.weapon))
+        ---@cast weapon -nil
         local armor = serializer:tes3armor(Item(tes3.objectType.armor))
+        ---@cast armor -nil
         local clothing = serializer:tes3clothing(Item(tes3.objectType.clothing))
+        ---@cast clothing -nil
 
         unitwind:expect(weapon.value).toBe(10)
         unitwind:expect(weapon.weight).toBe(2)
@@ -389,7 +403,9 @@ function this.Test()
 
         local serializer = serializerModule.new({ detailLevel = "standard" })
         local result = serializer:ObjectSummary(marker)
+        ---@cast result -nil
         local nonMarkerResult = serializer:ObjectSummary(nonMarker)
+        ---@cast nonMarkerResult -nil
 
         unitwind:expect(result.isLocationMarker).toBe(true)
         unitwind:expect(nonMarkerResult.isLocationMarker).toBe(nil)
@@ -461,7 +477,9 @@ function this.Test()
         end)
 
         local minimal = serializerModule.new({ detailLevel = "minimal" }):tes3mobilePlayer(mobile)
+        ---@cast minimal -nil
         local standard = serializerModule.new({ detailLevel = "standard" }):tes3mobilePlayer(mobile)
+        ---@cast standard -nil
 
         unitwind:expect(minimal.id).toBe("FargothRef")
         unitwind:expect(minimal.health.current).toBe(25)
@@ -494,6 +512,7 @@ function this.Test()
         }
 
         local result = serializerModule.new({ detailLevel = "standard" }):tes3mobileSpellProjectile(projectile)
+        ---@cast result -nil
 
         unitwind:expect(result.damage).toBe(20)
         unitwind:expect(result.expire).toBe(5)
@@ -511,6 +530,7 @@ function this.Test()
         end)
 
         unitwind:expect(ok).toBe(false)
+        ---@cast message string
         unitwind:expect(message:match("Circular JSON table")).NOT.toBe(nil)
     end)
 
@@ -522,6 +542,7 @@ function this.Test()
         end)
 
         unitwind:expect(ok).toBe(false)
+        ---@cast message string
         unitwind:expect(message:match("Invalid JSON userdata")).NOT.toBe(nil)
     end)
 
@@ -554,6 +575,7 @@ function this.Test()
         }
 
         local result = serializerModule.new({ detailLevel = "minimal", origin = origin }):Reference(reference)
+        ---@cast result -nil
 
         unitwind:expect(result.distance.units).toBe(7)
         unitwind:expect(math.abs(result.distance.meters - (7 * 0.3048 / 22.1)) < 1e-12).toBe(true)
@@ -565,6 +587,7 @@ function this.Test()
         serializer.stack[reference] = true
 
         local result = serializer:Reference(reference)
+        ---@cast result -nil
 
         unitwind:expect(result.circularReference).toBe(true)
         unitwind:expect(result.id).toBe("CycleRef")
@@ -572,11 +595,12 @@ function this.Test()
 
     unitwind:test("Unknown object types fail explicitly", function()
         local ok, message = pcall(function()
-            ---@diagnostic disable-next-line: param-type-mismatch
+            ---@diagnostic disable-next-line: param-type-mismatch, missing-fields
             serializerModule.new():AnyObject({ objectType = -1 })
         end)
 
         unitwind:expect(ok).toBe(false)
+        ---@cast message string
         unitwind:expect(message:match("Unknown TES3 object type")).NOT.toBe(nil)
     end)
 
@@ -593,7 +617,9 @@ function this.Test()
             unitwind:mock(serializerModule, handlerName, function()
                 return { handlerName = handlerName }
             end)
+            ---@diagnostic disable-next-line: missing-fields
             local result = serializer:AnyObject({ objectType = tes3.objectType[objectType] })
+            ---@cast result -nil
             unitwind:expect(result.handlerName).toBe(handlerName)
         end
     end)
@@ -616,7 +642,47 @@ function this.Test()
         end)
 
         unitwind:expect(ok).toBe(false)
+        ---@cast message string
         unitwind:expect(message:match("broken name")).NOT.toBe(nil)
+    end)
+
+    unitwind:test("Standard NPC summaries read instance-only fields only from instances", function()
+        local baseNpc = setmetatable({
+            id = "base",
+            objectType = tes3.objectType.npc,
+            isValid = function() return true end,
+            isInstance = false,
+        }, {
+            __index = function(_, key)
+                if key == "disposition" or key == "isGuard" then
+                    error("Instance-only field: " .. key)
+                end
+            end,
+        })
+        local instance = {
+            id = "instance",
+            objectType = tes3.objectType.npc,
+            isValid = function() return true end,
+            isInstance = true,
+            disposition = 42,
+            isGuard = true,
+        }
+        local serializer = serializerModule.new({ detailLevel = "standard" })
+        local baseSummary = serializer:tes3npc(baseNpc)
+        local instanceSummary = serializer:tes3npc(instance)
+        assert(baseSummary and instanceSummary)
+        unitwind:expect(baseSummary.disposition).toBe(nil)
+        unitwind:expect(baseSummary.isGuard).toBe(nil)
+        unitwind:expect(instanceSummary.disposition).toBe(42)
+        unitwind:expect(instanceSummary.isGuard).toBe(true)
+    end)
+
+    unitwind:test("Summary serializers preserve nil input", function()
+        local serializer = serializerModule.new({ detailLevel = "standard" })
+        unitwind:expect(serializer:ObjectSummary(nil)).toBe(nil)
+        unitwind:expect(serializer:ItemSummary(nil)).toBe(nil)
+        unitwind:expect(serializer:CellSummary(nil)).toBe(nil)
+        unitwind:expect(serializer:tes3npc(nil)).toBe(nil)
     end)
 
     local testsPassed = unitwind.testsPassed

@@ -1,6 +1,4 @@
 local this = {}
----@diagnostic disable: missing-fields
-
 ---@return MCP.UnitWindResult
 function this.Test()
     local unitwind = require("unitwind").new({
@@ -118,10 +116,13 @@ function this.Test()
 
     unitwind:test("Player Memory separates finalized identity, progression, and vitals", function()
         local mobilePlayer = MockReadyPlayer()
+        ---@diagnostic disable-next-line: missing-fields
         mobilePlayer.firstPerson = {
             name = "First Person Render NPC",
             female = false,
+            ---@diagnostic disable-next-line: missing-fields
             race = { name = "Render Race" },
+            ---@diagnostic disable-next-line: missing-fields
             class = { name = "Render Class" },
         }
         local module = CreateModule()
@@ -258,12 +259,14 @@ function this.Test()
         unitwind:expect(firstDocument.data.current_cell.id).toBe("Balmora")
         unitwind:expect(firstDocument.data.current_cell.resting_is_illegal).toBe(false)
 
+        ---@diagnostic disable-next-line: missing-fields
         tes3.dataHandler.currentCell = {
             id = "Forbidden Inn",
             displayName = "Forbidden Inn",
             isInterior = true,
             restingIsIllegal = true,
         }
+        ---@diagnostic disable-next-line: missing-fields
         module:OnCellChanged({})
         local secondDocument = ReadEntry(module.playerEntry)
         unitwind:expect(secondDocument.data.current_cell.id).toBe("Forbidden Inn")

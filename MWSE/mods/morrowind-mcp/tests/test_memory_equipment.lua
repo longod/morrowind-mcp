@@ -1,6 +1,4 @@
 local this = {}
----@diagnostic disable: missing-fields
-
 ---@return MCP.UnitWindResult
 function this.Test()
     local unitwind = require("unitwind").new({
@@ -128,6 +126,7 @@ function this.Test()
         unitwind:expect(cachedDocument.data.item_count).toBe(2)
         unitwind:expect(resource.publishCount).toBe(1)
 
+        ---@diagnostic disable-next-line: missing-fields
         module:OnEquipmentChanged({ reference = playerReference })
         unitwind:expect(module.equipmentEntry.cache.dirty).toBe(true)
         unitwind:expect(resource.publishCount).toBe(2)
@@ -145,13 +144,17 @@ function this.Test()
 
         local module, resource = CreateModule()
         ReadDocument(module)
+        ---@diagnostic disable-next-line: missing-fields
         module:OnEquipmentChanged({ reference = {} })
+        ---@diagnostic disable-next-line: missing-fields
         module:OnEquipmentChanged({ mobile = {} })
         unitwind:expect(module.equipmentEntry.cache.dirty).toBe(false)
 
+        ---@diagnostic disable-next-line: missing-fields
         module:OnEquipmentChanged({ mobile = mobilePlayer })
         unitwind:expect(module.equipmentEntry.cache.dirty).toBe(true)
         local publishCount = resource.publishCount
+        ---@diagnostic disable-next-line: missing-fields
         module:OnEquipmentChanged({ reference = playerReference })
         unitwind:expect(resource.publishCount).toBe(publishCount)
     end)
