@@ -15,6 +15,8 @@ local navigator = require("morrowind-mcp.navigation.navigator")
 local mcpui = require("morrowind-mcp.util.mcpui")
 local cellutil = require("morrowind-mcp.tes3.cell")
 local terrainGridManager = require("morrowind-mcp.navigation.terrain.manager")
+local obstacleService = require("morrowind-mcp.navigation.obstacles.service")
+local terrainParameters = require("morrowind-mcp.navigation.terrain.parameters")
 local debugGeometryProbe = require("morrowind-mcp.navigation.debug_geometry_probe")
 local visualizerModule = require("morrowind-mcp.navigation.visualizer")
 local ui_action = require("morrowind-mcp.util.ui_action")
@@ -173,6 +175,7 @@ end
 ---@field nextNavigationIndex integer
 ---@field navigationId string?
 ---@field terrainGridManager MCP.TerrainGridManager
+---@field obstacleService MCP.ObstacleService
 ---@field visualizer MCP.NavigationVisualizer?
 local this = {}
 setmetatable(this, { __index = base })
@@ -195,6 +198,8 @@ function this.new(params)
         end
     end
     instance.pathfinding = pathfinding.new({ onChanged = RequestVisualizationRefresh })
+    instance.obstacleService = obstacleService.new({ onChanged = RequestVisualizationRefresh,
+        clearanceMargin = terrainParameters.clearanceMargin })
     instance.terrainGridManager = terrainGridManager.new({
         onChanged = RequestVisualizationRefresh,
         retainInactiveGrids = config.development.retainInactiveTerrainGrids == true,
@@ -237,7 +242,7 @@ end
 ---@param self MCP.MwseHttpServer
 function this:CreateNavigationVisualizer()
     if config.development.debug and not self.visualizer then
-        self.visualizer = visualizerModule.new(self.pathfinding, self.terrainGridManager, config.development.navigationVisualizer)
+        self.visualizer = visualizerModule.new(self.pathfinding, self.terrainGridManager, config.development.navigationVisualizer, self.obstacleService)
         self.navigationVisualizerChangedCallback = function(options)
             if self.visualizer then
                 self.visualizer:SetDisplayOptions(options)
@@ -276,11 +281,14 @@ end
 --- Replace any active route and begin navigation using the explicitly selected source.
 ---@param destination MCP.PathfindingLocator
 ---@param routeSource MCP.RouteSource?
+---@param budget MCP.SearchBudget?
+---@param arrivalRadius number? Terrain goal radius.
+---@param options MCP.NavigatorStartOptions?
 ---@return boolean
 ---@return string?
 ---@return MCP.NavigatorStartResult?
 ---@return MCP.NavigatorStartFailure?
-function this:StartPlayerNavigation(destination, routeSource, budget)
+function this:StartPlayerNavigation(destination, routeSource, budget, arrivalRadius, options)
     if self.activeNavigator then
         self.activeNavigator:Release()
     end
@@ -294,6 +302,8 @@ function this:StartPlayerNavigation(destination, routeSource, budget)
     instance = navigator.new({
         pathfinding = self.pathfinding,
         terrainGridManager = self.terrainGridManager,
+        obstacleService = self.obstacleService,
+        supportSurfaces = true,
         onFinished = function(result)
             -- Ignore an older navigator that finished after a replacement already became active.
             if self.activeNavigator == instance then
@@ -306,7 +316,7 @@ function this:StartPlayerNavigation(destination, routeSource, budget)
         end,
     })
     self.activeNavigator = instance
-    local ok, message, navigation, failure = instance:Start(destination, routeSource, budget)
+    local ok, message, navigation, failure = instance:Start(destination, routeSource, budget, arrivalRadius, options)
     if not ok then
         -- Start can synchronously invoke onFinished; Release must not create a second terminal notification.
         instance:Release()
@@ -327,7 +337,7 @@ function this:StartPlayerNavigation(destination, routeSource, budget)
         return false, message, nil, failure
     end
     navigation.navigationId = self.navigationId
-    if config.notification.navigation and navigation then
+    if config.notification.navigation and navigation and navigation.waypointCount then
         mcpui.showNotifyMenu("Navigation started: following %d waypoints.", navigation.waypointCount)
     end
     return true, nil, navigation
@@ -878,6 +888,7 @@ function this:LoadTools()
     local params = {
         resource = self.resource,
         terrainGridManager = self.terrainGridManager,
+        obstacleService = self.obstacleService,
         -- Capability discovery reads static metadata through this callback without depending on the server type.
         GetPublishedTools = function()
             return self.tools
@@ -1223,8 +1234,8 @@ function this:OnToolsCall(params, request)
         NotifyProgress = function(progress, total, message)
             return self:NotifyProgress(sessionId, progressToken, progress, total, message)
         end,
-        NavigatePlayer = function(destination, routeSource)
-            return self:StartPlayerNavigation(destination, routeSource, RequestBudget(routeSource))
+        NavigatePlayer = function(destination, routeSource, arrivalRadius, options)
+            return self:StartPlayerNavigation(destination, routeSource, RequestBudget(routeSource), arrivalRadius, options)
         end,
         CancelPlayerNavigation = function()
             return self:CancelPlayerNavigation()
@@ -1235,18 +1246,24 @@ function this:OnToolsCall(params, request)
         GetPlayerNavigationState = function()
             return self:GetPlayerNavigationState()
         end,
-        IsDestinationWalkable = function(start, destination, routeSource)
+        IsDestinationWalkable = function(start, destination, routeSource, arrivalRadius)
             local budget = RequestBudget(routeSource)
             local path, reason, state
             if routeSource == "terrain" then
-                state, path, reason = self.terrainGridManager:FindPath(start, destination, { validateObstacles = false, budget = budget })
+                state, path, reason = self.terrainGridManager:FindPath(start, destination,
+                    { validateObstacles = false, budget = budget, arrivalRadius = arrivalRadius or 48 })
             else
                 path, reason = self.pathfinding:FindPath(start, destination, { walkOnly = true, budget = budget })
             end
             if reason == "search_limit" or reason == "terrain_pending" or reason == "terrain_unavailable" then
                 return nil, { complete = false, reason = reason }
             end
-            return path ~= nil, { complete = true }
+            local selectedGoalPosition
+            if routeSource == "terrain" and path then
+                local terrainPath = path --[[@as MCP.TerrainGridPath]]
+                selectedGoalPosition = terrainPath.endpoint or terrainPath.positions[#terrainPath.positions]
+            end
+            return path ~= nil, { complete = true, selectedGoalPosition = selectedGoalPosition }
         end,
         FindReachableTravelNodes = function(start, destination, routeSource)
             local provider = routeSource == "terrain" and self.terrainGridManager or self.pathfinding
@@ -2063,6 +2080,7 @@ function this:Start()
     target:RegisterEvent()
     self.pathfinding:RegisterEventHandlers()
     self.terrainGridManager:RegisterEventHandlers()
+    self.obstacleService:RegisterEventHandlers()
     self:CreateNavigationVisualizer()
 
     self.enterFrameCallback = function(e)
@@ -2162,6 +2180,7 @@ function this:Shutdown()
     self:ReleaseNavigationVisualizer()
 
     self.terrainGridManager:Release()
+    self.obstacleService:Release()
 
     self.pathfinding:UnregisterEventHandlers()
     target:UnregisterEvent()

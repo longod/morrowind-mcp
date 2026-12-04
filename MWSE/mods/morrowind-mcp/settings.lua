@@ -62,6 +62,7 @@ this.defaultConfig = {
             nodeEnabled = true,
             travelDoorEnabled = true,
             terrainEnabled = true,
+            staticObstacleEnabled = true,
         },
         logLevel = mwse.logLevel.info, ---@type mwseLogger.logLevel
         logToConsole = false,

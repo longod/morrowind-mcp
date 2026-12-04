@@ -9,11 +9,11 @@ local this = {}
 ---@field progressToken MCP.ProgressToken?
 ---@field NotifyProgress fun(progress: number, total: number?, message: string?): boolean
 -- TODO: Move runtime operations into an MCP.ToolExecutionServices interface so the generic tool context does not depend on concrete game actions.
----@field NavigatePlayer fun(destination: MCP.PathfindingLocator, routeSource: MCP.RouteSource?): boolean, string?, MCP.NavigatorStartResult?, MCP.NavigatorStartFailure?
+---@field NavigatePlayer fun(destination: MCP.PathfindingLocator, routeSource: MCP.RouteSource?, arrivalRadius: number?, options: MCP.NavigatorStartOptions?): boolean, string?, MCP.NavigatorStartResult?, MCP.NavigatorStartFailure?
 ---@field CancelPlayerNavigation fun(): boolean
 ---@field HasActivePlayerNavigation fun(): boolean
 ---@field GetPlayerNavigationState fun(): table
----@field IsDestinationWalkable fun(start: MCP.PathfindingLocator, destination: MCP.PathfindingLocator, routeSource: MCP.RouteSource?): boolean?, MCP.SearchMetadata?
+---@field IsDestinationWalkable fun(start: MCP.PathfindingLocator, destination: MCP.PathfindingLocator, routeSource: MCP.RouteSource?, arrivalRadius: number?): boolean?, MCP.SearchMetadata?
 ---@field FindReachableTravelNodes fun(start: MCP.PathfindingLocator, destination: MCP.PathfindingLocator?, routeSource: MCP.RouteSource?): MCP.PathfindingTravelNode[], MCP.SearchMetadata?
 
 ---@param params table?

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 
@@ -77,3 +78,46 @@ def InvokeInspector(endpoint: str, operation: dict[str, Any], timeout_seconds: i
     if not isinstance(document, dict):
         raise InspectorError("Inspector response root must be an object.")
     return InspectorResponse(arguments, completed.returncode, completed.stdout, completed.stderr, document)
+
+
+def InvokeTypedToolCalls(repo_root: Path, endpoint: str, operations: list[dict[str, Any]], timeout_seconds: int) -> list[dict[str, Any]]:
+    """Use the existing HTTP helper when Inspector CLI schema coercion would change negative-test JSON types."""
+    command = r"""
+$ErrorActionPreference = 'Stop'
+$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json -AsHashtable
+. (Join-Path $payload.root 'tests/mcp_http_client.ps1')
+$client = [System.Net.Http.HttpClient]::new()
+$client.Timeout = [TimeSpan]::FromSeconds($payload.timeout)
+$session = $null
+try {
+    $session = Start-McpSession -Client $client -Url $payload.endpoint -ClientName 'typed-tool-validation'
+    Send-McpNotification -Client $client -Url $payload.endpoint -SessionId $session.SessionId -Message @{
+        jsonrpc = '2.0'; method = 'notifications/initialized'
+    }
+    $results = [System.Collections.Generic.List[object]]::new()
+    $requestId = 2
+    foreach ($operation in $payload.operations) {
+        $result = Send-McpRequest -Client $client -Url $payload.endpoint -SessionId $session.SessionId -Message @{
+            jsonrpc = '2.0'; id = $requestId; method = 'tools/call'
+            params = @{ name = $operation.tool_name; arguments = $operation.arguments }
+        }
+        $results.Add($result)
+        $requestId++
+    }
+    ConvertTo-Json -InputObject @($results.ToArray()) -Depth 32 -Compress
+}
+finally {
+    if ($session) { Stop-McpSession -Client $client -Url $payload.endpoint -SessionId $session.SessionId -AllowMissing }
+    $client.Dispose()
+}
+"""
+    payload = {"root": str(repo_root), "endpoint": endpoint, "operations": operations, "timeout": timeout_seconds}
+    completed = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
+                               input=json.dumps(payload, allow_nan=False), capture_output=True, check=False,
+                               encoding="utf-8", errors="replace", timeout=(len(operations) + 3) * timeout_seconds + 15)
+    if completed.returncode != 0:
+        raise InspectorError(f"Typed HTTP validation failed: {completed.stderr.strip()}")
+    results = json.loads(completed.stdout)
+    if not isinstance(results, list) or len(results) != len(operations):
+        raise InspectorError("Typed HTTP validation returned an invalid response count.")
+    return results

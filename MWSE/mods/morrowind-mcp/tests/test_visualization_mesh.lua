@@ -134,6 +134,24 @@ function this.Test()
         unitwind:expect(mesh.vertices[1].z).toBe(34)
     end)
 
+    unitwind:test("BuildObstacleMeshes draws tight LAND and support edges orange", function()
+        local origin, east = { x = 0, y = 0, z = 0 }, { x = 100, y = 0, z = 0 }
+        ---@diagnostic disable-next-line: missing-fields
+        local meshes = visualizationMesh.BuildObstacleMeshes({ tiles = { { cell_id = "source", state = "ready",
+            unknown_count = 0, min = origin, max = { x = 100, y = 100, z = 0 }, blocked_edges = {}, blocked_nodes = {},
+            tight_edges = { { from = origin, to = east } } } },
+            ---@diagnostic disable-next-line: missing-fields
+            supports = { samples = {}, path = {}, edges = { { from = origin, to = east, tight = true },
+                { from = origin, to = { x = 0, y = 100, z = 0 } } } } }, { source = true }, 4, 0)
+        local function Orange(color) return color.r == 255 and color.g == 144 and color.b == 32 end
+        -- Four tile-border ribbons precede the tight ribbon.
+        unitwind:expect(#meshes.edges.colors).toBe(20)
+        unitwind:expect(Orange(meshes.edges.colors[1])).toBe(false)
+        unitwind:expect(Orange(meshes.edges.colors[17])).toBe(true)
+        unitwind:expect(Orange(meshes.support_edges.colors[1])).toBe(true)
+        unitwind:expect(Orange(meshes.support_edges.colors[5])).toBe(false)
+    end)
+
     local testsPassed, testsFailed = unitwind.testsPassed, unitwind.testsFailed
     unitwind:finish()
     return { testsPassed = testsPassed, testsFailed = testsFailed }

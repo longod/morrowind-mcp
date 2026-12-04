@@ -11,6 +11,7 @@ FIXTURE = EntranceFixture(
     door_reference="ex_cave_door_01", door_position={"x": -6650.55, "y": -66865.6, "z": 390.869},
     destination_cell="Addamasartus", same_exterior_cell=False,
     preflight="observations_20261104_002119.json",
+    require_static_obstacles=True,
 )
 
 

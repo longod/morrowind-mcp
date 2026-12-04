@@ -80,6 +80,12 @@ local this = {}
 ---@field validateObstacles boolean? False returns a terrain-only candidate without obstacle rays or learning.
 ---@field budget MCP.SearchBudget? Shared request-local budget, never reset by fallback or reroutes.
 ---@field walkOnly boolean? False includes directed exterior travel for classification only.
+---@field arrivalRadius number? Horizontal goal region; absent preserves internal point-goal compatibility.
+---@field goalAllowed (fun(position: MCP.PathfindingPosition): boolean)?
+---@field sampleAllowed (fun(grid: MCP.TerrainGrid, index: integer, position: MCP.PathfindingPosition): boolean)?
+---@field edgeAllowed (fun(grid: MCP.TerrainGrid, index: integer, other: MCP.TerrainGrid, target: integer, direction: MCP.TerrainGridDirection?): boolean)?
+---@field edgeCost (fun(grid: MCP.TerrainGrid, index: integer, other: MCP.TerrainGrid, target: integer, direction: MCP.TerrainGridDirection?): number)? Cost multiplier of at least one for walk edges.
+---@field onAttachments (fun(firstGrid: MCP.TerrainGrid, firstIndex: integer?, lastGrid: MCP.TerrainGrid, lastIndex: integer?))?
 
 ---@alias MCP.TerrainPathFailureReason "terrain_pending"|"terrain_unavailable"|"terrain_unsupported"|"no_path"|"search_limit"
 
@@ -125,7 +131,7 @@ local this = {}
 ---@field QueueActiveCells fun(self: MCP.TerrainGridManager)
 ---@field Step fun(self: MCP.TerrainGridManager)
 ---@field GetCellState fun(self: MCP.TerrainGridManager, cell: tes3cell?): string, MCP.TerrainGrid?
----@field FindPath fun(self: MCP.TerrainGridManager, start: MCP.PathfindingLocator, destination: MCP.PathfindingLocator, options: MCP.TerrainFindPathOptions?): MCP.TerrainGridAvailability, MCP.TerrainGridPath?, MCP.TerrainPathFailureReason?
+---@field FindPath fun(self: MCP.TerrainGridManager, start: MCP.PathfindingLocator, destination: MCP.PathfindingLocator, options: MCP.TerrainFindPathOptions?): MCP.TerrainGridAvailability, MCP.TerrainGridPath?, MCP.TerrainPathFailureReason?, table?
 ---@field RegisterEventHandlers fun(self: MCP.TerrainGridManager)
 ---@field Release fun(self: MCP.TerrainGridManager)
 ---@field GetStatus fun(self: MCP.TerrainGridManager): MCP.TerrainGridManagerStatus
@@ -600,6 +606,7 @@ end
 ---@return MCP.TerrainGridAvailability state
 ---@return MCP.TerrainGridPath? path
 ---@return MCP.TerrainPathFailureReason? reason
+---@return table? metadata Candidate-region precheck details; absent for ordinary point queries.
 function this:FindPath(start, destination, options)
     options = options or {}
     self.failureTrace, self.lastSearch = nil, nil
@@ -608,9 +615,57 @@ function this:FindPath(start, destination, options)
     if not grid then return reason == "terrain_pending" and "pending" or "unavailable", nil, reason end
     local destinationGrid
     destinationGrid, reason = self:Locate(destination)
-    if not destinationGrid then return reason == "terrain_pending" and "pending" or "unavailable", nil, reason end
+    if not destinationGrid and (not options.arrivalRadius or reason == "terrain_unsupported") then
+        return reason == "terrain_pending" and "pending" or "unavailable", nil, reason
+    end
+    local regionPending, regionUnavailable = false, false
     local searchOptions = { budget = budget, destinationGrid = destinationGrid, walkOnly = options.walkOnly ~= false,
-        getGrid = function(x, y) return self:GetGridAt(x, y) end }
+        arrivalRadius = options.arrivalRadius, directions = gridModule.directions,
+        edgeAllowed = options.edgeAllowed, edgeCost = options.edgeCost, sampleAllowed = options.sampleAllowed, goalAllowed = options.goalAllowed,
+        onAttachments = options.onAttachments, getGrid = function(x, y) return self:GetGridAt(x, y) end }
+    if options.arrivalRadius then
+        local radius, size = options.arrivalRadius, cellutil.exteriorCellSize
+        local candidates = {}
+        for column = math.floor((destination.position.x - radius) / size), math.floor((destination.position.x + radius) / size) do
+            for row = math.floor((destination.position.y - radius) / size), math.floor((destination.position.y + radius) / size) do
+                if not budget:Work() then return "unavailable", nil, "search_limit" end
+                local nearestX = math.max(column * size, math.min((column + 1) * size, destination.position.x))
+                local nearestY = math.max(row * size, math.min((row + 1) * size, destination.position.y))
+                if (nearestX - destination.position.x) ^ 2 + (nearestY - destination.position.y) ^ 2 <= radius * radius then
+                    local known, pending = self:GetGridAt(column, row)
+                    if not known then
+                        if pending then regionPending = true else regionUnavailable = true end
+                    else
+                        candidates[#candidates + 1] = known
+                    end
+                end
+            end
+        end
+        local found = false
+        for _, candidate in ipairs(candidates) do
+            local firstColumn = math.max(0, math.floor((destination.position.x - radius - candidate.originX) / candidate.interval) - 1)
+            local lastColumn = math.min(candidate.width - 1, math.ceil((destination.position.x + radius - candidate.originX) / candidate.interval) + 1)
+            local firstRow = math.max(0, math.floor((destination.position.y - radius - candidate.originY) / candidate.interval) - 1)
+            local lastRow = math.min(candidate.height - 1, math.ceil((destination.position.y + radius - candidate.originY) / candidate.interval) + 1)
+            for row = firstRow, lastRow do
+                for column = firstColumn, lastColumn do
+                    if not budget:Work() then return "unavailable", nil, "search_limit" end
+                    if search.GoalAt(search.Node(candidate, candidate:Index(column, row)), destination.position,
+                        radius, searchOptions, budget) then found = true; break end
+                end
+                if found then break end
+            end
+            if found then break end
+        end
+        if budget.limited then return "unavailable", nil, "search_limit" end
+        if not found then
+            reason = regionPending and "terrain_pending" or (regionUnavailable and "terrain_unavailable" or "no_path")
+            self.lastSearch = { reason = reason, expansions = budget.expansions, operations = budget.operations,
+                arrival_radius = radius, empty_goal_region = true,
+                elapsed_milliseconds = (budget.clock() - budget.started) * 1000 }
+            return regionPending and "pending" or "unavailable", nil, reason, { emptyGoalRegion = true }
+        end
+    end
     if options.walkOnly == false then
         local _, travel = self:PrepareTravel(budget)
         if budget.limited then return "unavailable", nil, "search_limit" end
@@ -618,10 +673,12 @@ function this:FindPath(start, destination, options)
     end
     local maxReroutes = options.validateObstacles == false and 1 or (options.maxReroutes or 8)
     for _ = 1, maxReroutes do
-        searchOptions.trace = { maxSamples = diagnostics.maxTraceSamples }
+        -- Deferred LAND-only diagnostics cannot explain a graph filtered by an external obstacle layer.
+        searchOptions.trace = not options.edgeAllowed and not options.arrivalRadius and { maxSamples = diagnostics.maxTraceSamples } or nil
         local path
         path, reason = grid:FindPath(start.position, destination.position, searchOptions)
-        self.lastSearch = { start_cell_id = grid.cellId, destination_cell_id = destinationGrid.cellId,
+        self.lastSearch = { start_cell_id = grid.cellId, destination_cell_id = destinationGrid and destinationGrid.cellId,
+            arrival_radius = options.arrivalRadius,
             reason = reason, expansions = budget.expansions, operations = budget.operations,
             elapsed_milliseconds = (budget.clock() - budget.started) * 1000,
             settled_cell_ids = table.keys(budget.terrainCells or {}, true), seam_edges = budget.terrainSeams or 0,
@@ -630,11 +687,15 @@ function this:FindPath(start, destination, options)
         self.lastSearch.start_position, self.lastSearch.goal_position = Position(start.position), Position(destination.position)
         if not path then
             reason = reason or "no_path"
+            if reason == "no_path" and regionPending then reason = "terrain_pending"
+            elseif reason == "no_path" and regionUnavailable then reason = "terrain_unavailable" end
+            self.lastSearch.reason = reason
             local trace = searchOptions.trace
-            trace.startPosition, trace.goalPosition = self.lastSearch.start_position, self.lastSearch.goal_position
+            if trace then trace.startPosition, trace.goalPosition = self.lastSearch.start_position, self.lastSearch.goal_position end
             self.failureTrace = trace
             return reason == "terrain_pending" and "pending" or "unavailable", nil, reason
         end
+        if options.arrivalRadius then self.lastSearch.selected_goal_position = path.endpoint or path.positions[#path.positions] end
         if options.validateObstacles == false then return "ready", path end
         local blocked = false
         for index = 1, table.size(path.indices) - 1 do

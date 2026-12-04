@@ -14,6 +14,7 @@ local this = {}
 ---@field nodeEnabled boolean
 ---@field travelDoorEnabled boolean
 ---@field terrainEnabled boolean
+---@field staticObstacleEnabled boolean
 
 ---@class MCP.NavigationVisualizerOptions : MCP.NavigationVisualizerDisplayOptions
 ---@field enabled boolean
@@ -37,6 +38,9 @@ local this = {}
 ---@field logger mwseLogger
 ---@field pathfinding MCP.Pathfinding
 ---@field terrainGridManager MCP.TerrainGridManager
+---@field obstacleService MCP.ObstacleService?
+---@field obstacleRoot niNode?
+---@field obstacleRefreshRequested boolean
 ---@field options MCP.NavigationVisualizerOptions
 ---@field root niNode?
 ---@field parent niNode?
@@ -57,7 +61,7 @@ local this = {}
 ---@field Refresh fun(self: MCP.NavigationVisualizer)
 ---@field Tick fun(self: MCP.NavigationVisualizer)
 ---@field Remove fun(self: MCP.NavigationVisualizer)
----@field RequestRefresh fun(self: MCP.NavigationVisualizer, layer: "graph"|"terrain"?, cellId: MCP.CellIdentityKey?)
+---@field RequestRefresh fun(self: MCP.NavigationVisualizer, layer: "graph"|"terrain"|"obstacles"?, cellId: MCP.CellIdentityKey?)
 ---@field SetEnabled fun(self: MCP.NavigationVisualizer, enabled: boolean)
 ---@field SetGraphEnabled fun(self: MCP.NavigationVisualizer, enabled: boolean)
 ---@field SetTerrainEnabled fun(self: MCP.NavigationVisualizer, enabled: boolean)
@@ -75,6 +79,7 @@ local defaultOptions = {
     nodeEnabled = true,
     travelDoorEnabled = true,
     terrainEnabled = true,
+    staticObstacleEnabled = true,
     depthTest = true,
     graphWidth = 4,
     graphOffset = 4,
@@ -149,12 +154,15 @@ end
 ---@param pathfinding MCP.Pathfinding
 ---@param terrainGridManager MCP.TerrainGridManager
 ---@param options MCP.NavigationVisualizerOptions|MCP.NavigationVisualizerDisplayOptions|nil
+---@param obstacleService MCP.ObstacleService? Read only through snapshots; drawing never requests bakes.
 ---@return MCP.NavigationVisualizer
-function this.new(pathfinding, terrainGridManager, options)
+function this.new(pathfinding, terrainGridManager, options, obstacleService)
     local instance = {
         logger = require("morrowind-mcp.logger").Get({ moduleName = "navigation_visualizer" }),
         pathfinding = pathfinding,
         terrainGridManager = terrainGridManager,
+        obstacleService = obstacleService,
+        obstacleRefreshRequested = true,
         options = MergeOptions(options),
         root = nil,
         parent = nil,
@@ -333,6 +341,9 @@ local function EnsureRoot(self)
     self.graphRoot.name = "MorrowindMCP:NavigationVisualizer:Graph"
     self.root:attachChild(self.terrainRoot)
     self.root:attachChild(self.graphRoot)
+    self.obstacleRoot = niNode.new()
+    self.obstacleRoot.name = "MorrowindMCP:NavigationVisualizer:Obstacles"
+    self.root:attachChild(self.obstacleRoot)
     self.parent = parent
     parent:attachChild(self.root)
     parent:update()
@@ -420,7 +431,8 @@ end
 --- Rebuild the complete read-only scene representation after its source signature changes.
 ---@param self MCP.NavigationVisualizer
 function this:Refresh()
-    if not self.options.enabled or (not self.options.graphEnabled and not self.options.terrainEnabled) then
+    local obstaclesEnabled = self.obstacleService ~= nil and self.options.staticObstacleEnabled
+    if not self.options.enabled or (not self.options.graphEnabled and not self.options.terrainEnabled and not obstaclesEnabled) then
         self:Remove()
         return
     end
@@ -428,6 +440,17 @@ function this:Refresh()
         return
     end
     EnsureRenderStates(self)
+    if self.obstacleRoot and self.obstacleRefreshRequested then
+        self.obstacleRoot:detachAllChildren()
+        if obstaclesEnabled then
+            local meshes = meshBuilder.BuildObstacleMeshes(self.obstacleService:GetSnapshot(),
+                self.terrainGridManager.activeCellIds, self.options.terrainWidth, self.options.terrainOffset + 4)
+            for _, kind in ipairs({ "edges", "nodes", "support_edges", "support_nodes" }) do
+                local shape = CreateShape(self, "MorrowindMCP:Obstacles:" .. kind, meshes[kind])
+                if shape then self.obstacleRoot:attachChild(shape) end
+            end
+        end
+    end
     if not self.options.terrainEnabled then
         ClearTerrainShapes(self)
     elseif self.terrainRefreshAll then
@@ -463,14 +486,17 @@ function this:Refresh()
     self.terrainRefreshAll = false
     self.terrainRefreshCellIds = {}
     self.refreshRequested = false
+    self.obstacleRefreshRequested = false
     self.logger:debug("Rebuilt navigation visualization: graphEdges=%d terrainCells=%d", table.size(self.pathfinding.edges), table.size(self.terrainGridManager.grids))
 end
 
 --- Schedule a layer refresh after navigation source state changes.
----@param layer "graph"|"terrain"?
+---@param layer "graph"|"terrain"|"obstacles"?
 ---@param cellId MCP.CellIdentityKey?
 function this:RequestRefresh(layer, cellId)
-    if layer == "graph" then
+    if layer == "obstacles" then
+        self.obstacleRefreshRequested = true
+    elseif layer == "graph" then
         self.graphRefreshRequested = true
         if cellId then
             for affectedCellId in pairs(this.GetGraphRefreshCellIds(self.pathfinding, cellId)) do
@@ -489,6 +515,7 @@ function this:RequestRefresh(layer, cellId)
         self.graphRefreshRequested = true
         self.graphRefreshAll = true
         self.terrainRefreshAll = true
+        self.obstacleRefreshRequested = true
     end
     self.refreshRequested = true
 end
@@ -523,6 +550,10 @@ end
 --- Apply changed MCM display items without overwriting unrelated debug-menu layer overrides.
 ---@param options table<string, boolean>
 function this:SetDisplayOptions(options)
+    if options.staticObstacleEnabled ~= nil and self.options.staticObstacleEnabled ~= options.staticObstacleEnabled then
+        self.options.staticObstacleEnabled = options.staticObstacleEnabled
+        self:RequestRefresh("obstacles")
+    end
     local graphChanged = false
     for _, key in ipairs(graphDisplayOptions) do
         if options[key] ~= nil and self.options[key] ~= options[key] then
@@ -573,6 +604,8 @@ function this:Remove()
     self.terrainRoot = nil
     self.graphRoot = nil
     self.graphRoots = {}
+    self.obstacleRoot = nil
+    self.obstacleRefreshRequested = true
 end
 
 return this

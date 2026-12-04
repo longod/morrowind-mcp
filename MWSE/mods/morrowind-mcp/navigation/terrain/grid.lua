@@ -50,6 +50,11 @@ local directions = {
 ---@field cost number Accumulated horizontal and elevation cost.
 ---@field cellIds MCP.CellIdentityKey[]? Cell ownership for each sample, including boundary duplicates.
 ---@field transitions string[]? Incoming walk, seam or travel transition for each sample.
+---@field endpoint MCP.PathfindingPosition? Supported point on the final LAND edge inside an arrival region.
+---@field endpointDirection MCP.TerrainGridDirection? Final partial-edge direction from the last grid sample.
+---@field costsKnown boolean? Obstacle routes: every sample's obstacle state was baked when the path was searched.
+---@field tightEdges integer? Obstacle routes: walk edges charged as tight, including a tight goal connector.
+---@field tightLength number? Obstacle routes: horizontal length of `tightEdges`.
 
 ---@class MCP.TerrainGrid
 ---@field cellId MCP.CellIdentityKey
@@ -76,7 +81,7 @@ local directions = {
 ---@field GetNeighborIndex fun(self: MCP.TerrainGrid, fromIndex: integer, direction: MCP.TerrainGridDirection): integer?
 ---@field CanTraverse fun(self: MCP.TerrainGrid, fromIndex: integer, direction: MCP.TerrainGridDirection, explain: boolean?): boolean, string?
 ---@field SetEdgeBlocked fun(self: MCP.TerrainGrid, fromIndex: integer, toIndex: integer, blocked: boolean): boolean
----@field FindNearestWalkable fun(self: MCP.TerrainGrid, position: MCP.PathfindingPosition|tes3vector3, budget: MCP.SearchBudget?): integer?
+---@field FindNearestWalkable fun(self: MCP.TerrainGrid, position: MCP.PathfindingPosition|tes3vector3, budget: MCP.SearchBudget?, allowed: (fun(index: integer): boolean)?): integer?
 ---@field Heuristic fun(self: MCP.TerrainGrid, first: integer, second: integer): number
 ---@field FindPath fun(self: MCP.TerrainGrid, start: MCP.PathfindingPosition|tes3vector3, destination: MCP.PathfindingPosition|tes3vector3, options: table?): MCP.TerrainGridPath?, string?
 ---@field InterpolateHeight fun(self: MCP.TerrainGrid, x: number, y: number): number?
@@ -255,12 +260,12 @@ end
 --- The scan avoids repeatedly visiting out-of-bounds square rings when no sample is walkable.
 ---@param position MCP.PathfindingPosition|tes3vector3
 ---@return integer?
-function this:FindNearestWalkable(position, budget)
+function this:FindNearestWalkable(position, budget, allowed)
     local bestIndex = nil
     local bestDistance = nil
     for index = 1, self.width * self.height do
         if budget and not budget:Work() then return nil end
-        if self:IsWalkable(index) then
+        if self:IsWalkable(index) and (not allowed or allowed(index)) then
             local world = self:WorldPosition(index)
             local dx = world.x - position.x
             local dy = world.y - position.y

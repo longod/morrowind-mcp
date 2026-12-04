@@ -17,11 +17,11 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(TESTS))
 
 from case_api import CaseDefinition, CaseDefinitionError, Run, Scenario, Suite, Wait
-from mwmcp_test_support.inspector import InspectorResponse
+from mwmcp_test_support.inspector import InspectorResponse, InvokeTypedToolCalls
 from mwmcp_test_support.lifecycle import LifecycleError, PrepareMorrowindInput, SetTestContext
 from runner import CaseExecutionError, CopyMwseLog, ExecuteSuite, GenerateSummary, IntegrationError, ListSaveNames, ReadinessFailed, ReadinessTimeout, ScreenshotArtifacts, WaitForReady
 from suite_loader import LoadCases, LoadSuites
-from suites import initial_addamasartus, terrain_addamasartus, terrain_draren_thiralas, terrain_navigate
+from suites import initial_addamasartus, terrain_addamasartus, terrain_draren_thiralas, terrain_navigate, terrain_partial
 import run as integration_run
 
 
@@ -613,6 +613,54 @@ class AddamasartusScenarioTests(unittest.TestCase):
             with self.subTest(state=state), self.assertRaisesRegex(RuntimeError, "identity/source"):
                 initial_addamasartus.RequireNavigation(state, "one", "terrain")
 
+    def test_arrival_region_uses_engine_range_and_preserves_fixed_target(self):
+        initial = self.Player()
+        door = self.Door()
+        target = initial_addamasartus.SelectEntrance([door], initial)
+        final = {"cell": door["cell"], "position": {**door["position"], "x": door["position"]["x"] + 100}}
+        state = {"status": "completed", "active": False, "arrival_radius": 192}
+        initial_addamasartus.RequireArrival([initial, final], state, target, arrival_radius=192)
+        with self.assertRaises(RuntimeError):
+            initial_addamasartus.RequireArrival([initial, final], state, target)
+        far = {**final, "position": {**final["position"], "x": door["position"]["x"] + 193}}
+        with self.assertRaises(RuntimeError):
+            initial_addamasartus.RequireArrival([initial, far], state, target, arrival_radius=192)
+        self.assertEqual(initial_addamasartus.ActivationArrivalRadius({"structuredContent": {"activation_distance": 192}}), 192)
+        for value in (None, True, 0, -1, float("nan"), float("inf"), 8193, "192"):
+            with self.subTest(value=value), self.assertRaises(RuntimeError):
+                initial_addamasartus.ActivationArrivalRadius({"structuredContent": {"activation_distance": value}})
+        self.assertNotIn("arrival_radius", initial_addamasartus.PositionArguments("pathgrid", target["position"], 192))
+
+    def test_planning_requires_no_movement_and_a_stationary_player(self):
+        player = self.Player()
+        anchor = player["position"]
+        planning = {"status": "planning", "movement_started": False}
+        initial_addamasartus.RequirePlanningStationary(planning, player, anchor)
+        with self.assertRaisesRegex(RuntimeError, "before obstacle verification"):
+            initial_addamasartus.RequirePlanningStationary({**planning, "movement_started": True}, player, anchor)
+        moved = {**player, "position": {**anchor, "x": anchor["x"] + 9}}
+        with self.assertRaisesRegex(RuntimeError, "before obstacle verification"):
+            initial_addamasartus.RequirePlanningStationary(planning, moved, anchor)
+
+    def test_obstacle_acceptance_requires_detection_replanning_and_nonmoving_planning(self):
+        planning = {"status": "planning", "movement_started": False}
+        verified = {"obstacles": {"blocked_edges": 4, "searches": 2}}
+        initial_addamasartus.RequireObstacleEvidence([planning, verified])
+        for states in ([verified], [planning], [planning, {"obstacles": {"blocked_edges": 0, "searches": 2}}],
+                       [planning, {"obstacles": {"blocked_edges": 4, "searches": 1}}]):
+            with self.subTest(states=states), self.assertRaises(RuntimeError):
+                initial_addamasartus.RequireObstacleEvidence(states)
+        supported = {"obstacles": {"blocked_edges": 4, "searches": 1, "route_planner": "layered",
+                                   "support_static_nodes": 2, "validated_connections": 3}}
+        initial_addamasartus.RequireObstacleEvidence([planning, supported])
+        for field in ("support_static_nodes", "validated_connections"):
+            invalid = {"obstacles": {**supported["obstacles"], field: 0}}
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                initial_addamasartus.RequireObstacleEvidence([planning, invalid])
+        retired = {"obstacles": {**supported["obstacles"], "route_planner": "support"}}
+        with self.assertRaises(RuntimeError):
+            initial_addamasartus.RequireObstacleEvidence([planning, retired])
+
     def test_timing_labels_do_not_confuse_client_latency_with_server_search(self):
         samples = [{"client_call_latency_ms": 3000, "server_last_search": {"elapsed_milliseconds": 20}},
                    {"client_call_latency_ms": 5000, "server_last_search": {"elapsed_milliseconds": 30}}]
@@ -893,10 +941,15 @@ class TerrainEntranceScenarioTests(unittest.TestCase):
             door = self.Door(fixture)
             final = {"cell": door["cell"], "position": door["position"]}
             interior = {"cell": door["destination"]["cell"], "position": {"x": 0, "y": 0, "z": 0}}
-            completed = {"navigation_id": "one", "route_source": "terrain", "status": "completed", "active": False}
+            completed = {"navigation_id": "one", "route_source": "terrain", "status": "completed", "active": False,
+                         "obstacles": {"blocked_edges": 4, "searches": 2}}
             responses = [{"structuredContent": {"activators": [door]}}]
+            if fixture.require_static_obstacles:
+                responses += [{"structuredContent": {"activation_distance": 192}}]
             responses += [{"structuredContent": {"route_source": "terrain", "destination_walkable": True}}] * 3
-            responses += [{"structuredContent": completed}, {"structuredContent": {"target_id": fixture.door_reference}},
+            responses += [{"structuredContent": {"navigation_id": "one", "route_source": "terrain", "status": "planning",
+                                                 "movement_started": False, "arrival_radius": 192 if fixture.require_static_obstacles else 48}},
+                          {"structuredContent": {"target_id": fixture.door_reference}},
                           {"structuredContent": {"playerTarget": door}}, {"isError": False}]
             grid = {"ready_cell_ids": [fixture.initial_cell, fixture.door_cell], "pending_count": 0, "queued_count": 0,
                     "last_search": {"elapsed_milliseconds": 2, "expansions": 3}}
@@ -915,6 +968,60 @@ class TerrainEntranceScenarioTests(unittest.TestCase):
             self.assertEqual(evidence["cleanup_navigation"], {"active": False})
             self.assertEqual(sum(call.args[4] == "mw-player-action" for call in call.call_args_list), 1)
 
+    def test_replanning_anchor_is_sampled_after_the_planning_transition(self):
+        for fixture in self.fixtures:
+            initial = self.Player(fixture)
+            door = self.Door(fixture)
+            final = {"cell": door["cell"], "position": door["position"]}
+            interior = {"cell": door["destination"]["cell"], "position": {"x": 0, "y": 0, "z": 0}}
+
+            def Moved(offset):
+                return {**initial, "position": {**initial["position"], "x": initial["position"]["x"] + offset}}
+            active = {"navigation_id": "one", "route_source": "terrain", "active": True}
+            moving = {**active, "status": "moving", "movement_started": True}
+            planning = {**active, "status": "planning", "movement_started": False}
+            completed = {"navigation_id": "one", "route_source": "terrain", "status": "completed", "active": False,
+                         "obstacles": {"blocked_edges": 4, "searches": 2}}
+            responses = [{"structuredContent": {"activators": [door]}}]
+            if fixture.require_static_obstacles:
+                responses += [{"structuredContent": {"activation_distance": 192}}]
+            responses += [{"structuredContent": {"route_source": "terrain", "destination_walkable": True}}] * 3
+            responses += [{"structuredContent": {"navigation_id": "one", "route_source": "terrain", "status": "planning",
+                                                 "movement_started": False, "arrival_radius": 192 if fixture.require_static_obstacles else 48}},
+                          {"structuredContent": {"target_id": fixture.door_reference}},
+                          {"structuredContent": {"playerTarget": door}}, {"isError": False}]
+            grid = {"ready_cell_ids": [fixture.initial_cell, fixture.door_cell], "pending_count": 0, "queued_count": 0,
+                    "last_search": {"elapsed_milliseconds": 2, "expansions": 3}}
+            players = [initial, initial, Moved(100), Moved(200), Moved(300), Moved(300), final, final, interior]
+            with (self.subTest(destination=fixture.destination_cell),
+                  patch.object(initial_addamasartus, "Content", side_effect=responses),
+                  patch.object(initial_addamasartus, "Player", side_effect=players),
+                  patch.object(initial_addamasartus, "GridStatus", return_value=grid),
+                  patch.object(initial_addamasartus, "Navigation",
+                               side_effect=[moving, planning, planning, completed, {"active": False}])):
+                evidence = initial_addamasartus.RunEntrance("test", 1, None, print, "terrain", fixture)
+            self.assertTrue(evidence["door_transition_verified"])
+            self.assertIn(Moved(300), evidence["player_samples"])
+
+    def test_partial_route_acceptance_requires_an_incomplete_verified_stop_outside_the_region(self):
+        door = terrain_partial.FIXTURE.door_position
+        route = {"kind": "partial", "waypoints": [{"x": 0, "y": 0, "z": 0}], "verification_scope": ["land_line"],
+                 "remaining_line_distance": 300.0, "frontier": {"reason": "search_limit"},
+                 "stop_position": {**door, "x": door["x"] - 300}}
+        state = {"search_complete": False, "route": route}
+        self.assertEqual(terrain_partial.RequirePartialRoute(state), route)
+        invalid = (
+            {**state, "route": {**route, "kind": "complete"}},
+            {**state, "route": {**route, "waypoints": []}},
+            {**state, "route": {**route, "verification_scope": []}},
+            {**state, "route": {**route, "frontier": {}}},
+            {**state, "search_complete": True},
+            {**state, "route": {**route, "stop_position": dict(door)}},
+        )
+        for candidate in invalid:
+            with self.subTest(state=candidate), self.assertRaises(RuntimeError):
+                terrain_partial.RequirePartialRoute(candidate)
+
     def test_both_named_activations_reject_wrong_interior_id_even_with_matching_name(self):
         for fixture in self.fixtures:
             door = self.Door(fixture)
@@ -931,6 +1038,19 @@ class TerrainEntranceScenarioTests(unittest.TestCase):
             self.assertEqual(evidence["after_activation"], interior)
             self.assertNotIn("door_transition_verified", evidence)
             self.assertEqual(sum(call.args[4] == "mw-player-action" for call in call.call_args_list), 1)
+
+
+class TypedToolValidationTests(unittest.TestCase):
+    def test_numeric_strings_are_json_strings_and_not_interpolated_into_commands(self):
+        operations = [{"tool_name": "mw-route-fetch", "arguments": {"arrival_radius": "48"}}]
+        with patch("mwmcp_test_support.inspector.subprocess.run") as execute:
+            execute.return_value.returncode = 0
+            execute.return_value.stdout = '[{"isError":true}]'
+            result = InvokeTypedToolCalls(Path("root"), "http://test", operations, 10)
+        self.assertTrue(result[0]["isError"])
+        payload = json.loads(execute.call_args.kwargs["input"])
+        self.assertIsInstance(payload["operations"][0]["arguments"]["arrival_radius"], str)
+        self.assertNotIn("arrival_radius", execute.call_args.args[0][-1])
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ class EntranceFixture:
     destination_cell: str
     same_exterior_cell: bool
     preflight: str
+    require_static_obstacles: bool = False
 
 
 INITIAL_FIXTURE = EntranceFixture(
@@ -107,13 +108,43 @@ def GridStatus(endpoint, timeout, invoke, log):
     })["structuredContent"]
 
 
-def PositionArguments(source, position):
-    return {"route_source": source, **{f"position_{axis}": position[axis] for axis in ("x", "y", "z")}}
+def PositionArguments(source, position, arrival_radius=None):
+    arguments = {"route_source": source, **{f"position_{axis}": position[axis] for axis in ("x", "y", "z")}}
+    if source == "terrain" and arrival_radius is not None:
+        arguments["arrival_radius"] = arrival_radius
+    return arguments
+
+
+def ActivationArrivalRadius(response):
+    radius = response.get("structuredContent", {}).get("activation_distance")
+    if isinstance(radius, bool) or not isinstance(radius, (int, float)) or not math.isfinite(radius) or not 0.001 <= radius <= 8192:
+        raise RuntimeError(f"The engine activation distance is unavailable or outside the arrival-radius contract: {response}")
+    return radius
 
 
 def RequireNavigation(state, navigation_id, source):
     if not navigation_id or state.get("navigation_id") != navigation_id or state.get("route_source") != source:
         raise RuntimeError(f"Navigation identity/source changed: {state}")
+
+
+def RequirePlanningStationary(state, player, anchor):
+    if state.get("status") == "planning":
+        if state.get("movement_started") is not False or HorizontalDistance(player["position"], anchor) > 8:
+            raise RuntimeError(f"Movement started before obstacle verification: state={state}, player={player}")
+
+
+def RequireObstacleEvidence(states):
+    observations = []
+    for state in states:
+        observations.append(state.get("obstacles") or {})
+        observations.extend(state.get("obstacle_history") or [])
+    if not any(state.get("status") == "planning" and state.get("movement_started") is False for state in states):
+        raise RuntimeError("The fixed obstacle fixture did not expose non-moving planning.")
+    verified_support_route = any(item.get("route_planner") == "layered" and item.get("support_static_nodes", 0) > 0
+                                 and item.get("validated_connections", 0) > 0 for item in observations)
+    if (not any(item.get("blocked_edges", 0) > 0 for item in observations)
+            or not (verified_support_route or any(item.get("searches", 0) > 1 for item in observations))):
+        raise RuntimeError("The fixed obstacle fixture lacks blocked-edge detection and replanning evidence.")
 
 
 def RecordPlayerSample(evidence, player, started, fixture=INITIAL_FIXTURE):
@@ -127,7 +158,7 @@ def RecordPlayerSample(evidence, player, started, fixture=INITIAL_FIXTURE):
         raise RuntimeError(f"Player left the permitted exterior before explicit activation: {player}")
 
 
-def RequireArrival(samples, state, target, fixture=INITIAL_FIXTURE):
+def RequireArrival(samples, state, target, fixture=INITIAL_FIXTURE, arrival_radius=48):
     final = samples[-1]
     grids = {(sample["cell"].get("gridX"), sample["cell"].get("gridY"))
              for sample in samples if sample["cell"].get("isInterior") is False}
@@ -140,9 +171,10 @@ def RequireArrival(samples, state, target, fixture=INITIAL_FIXTURE):
             or (fixture.same_exterior_cell and any(CellIdentity(sample["cell"]) != fixture.initial_cell for sample in samples))
             or not policy_matches
             or CellIdentity(final["cell"]) != target["source_cell_id"]
-            or HorizontalDistance(final["position"], target["position"]) > 48):
+            or HorizontalDistance(final["position"], target["position"]) > arrival_radius
+            or (state.get("arrival_radius") is not None and state["arrival_radius"] != arrival_radius)):
         policy = "same-cell arrival" if fixture.same_exterior_cell else "crossing"
-        raise RuntimeError(f"No completed physical exterior {policy}/48-unit arrival: state={state}, grids={grids}, final={final}")
+        raise RuntimeError(f"No completed physical exterior {policy}/{arrival_radius}-unit arrival: state={state}, grids={grids}, final={final}")
 
 
 def SummarizeTimings(planning, source):
@@ -226,7 +258,7 @@ def RunEntrance(endpoint, timeout, invoke, log, source, fixture=INITIAL_FIXTURE)
                 "fixed_target": {"reference_id": fixture.door_reference, "source_cell_id": fixture.door_cell,
                                  "position": fixture.door_position, "destination_cell": fixture.destination_cell},
                 "limits": "server internal defaults; no suite overrides or fallback",
-                "preflight": fixture.preflight}
+                "preflight": fixture.preflight, "navigation_states": []}
     failure = None
     try:
         before = Player(endpoint, timeout, invoke, log)
@@ -237,6 +269,12 @@ def RunEntrance(endpoint, timeout, invoke, log, source, fixture=INITIAL_FIXTURE)
         })["structuredContent"]["activators"]
         target = SelectEntrance(references, before, fixture)
         evidence["target"] = target
+        arrival_radius = 48
+        if source == "terrain" and fixture.require_static_obstacles:
+            observed = Content(endpoint, timeout, invoke, log, "mw-target-fetch", {"detail_level": "minimal"})
+            evidence["activation_distance_observation"] = observed
+            arrival_radius = ActivationArrivalRadius(observed)
+        evidence["arrival_radius"] = arrival_radius
         deadline = time.monotonic() + 30
         while True:
             grid = GridStatus(endpoint, timeout, invoke, log)
@@ -249,7 +287,7 @@ def RunEntrance(endpoint, timeout, invoke, log, source, fixture=INITIAL_FIXTURE)
             time.sleep(0.25)
         for repetition in range(PLANNING_REPETITIONS):
             started = time.perf_counter()
-            response = Content(endpoint, timeout, invoke, log, "mw-route-fetch", PositionArguments(source, target["position"]), allow_error=True)
+            response = Content(endpoint, timeout, invoke, log, "mw-route-fetch", PositionArguments(source, target["position"], arrival_radius), allow_error=True)
             latency = (time.perf_counter() - started) * 1000
             sample = {"repetition": repetition + 1, "client_call_latency_ms": latency, "response": response}
             evidence["planning"].append(sample)
@@ -268,7 +306,7 @@ def RunEntrance(endpoint, timeout, invoke, log, source, fixture=INITIAL_FIXTURE)
                 raise RuntimeError(f"Fixed {source} planning failed; no alternate target/provider or door activation: {response}")
         started = time.perf_counter()
         response = Content(endpoint, timeout, invoke, log, "mw-route-navigate", {
-            "action": "navigate", **PositionArguments(source, target["position"]),
+            "action": "navigate", **PositionArguments(source, target["position"], arrival_radius),
         }, allow_error=True)
         evidence["navigate_client_call_latency_ms"] = (time.perf_counter() - started) * 1000
         evidence["navigation_start"] = response
@@ -278,8 +316,13 @@ def RunEntrance(endpoint, timeout, invoke, log, source, fixture=INITIAL_FIXTURE)
             raise RuntimeError(f"Fixed {source} navigation did not start: {response}")
         navigation_id = response["structuredContent"].get("navigation_id")
         RequireNavigation(response["structuredContent"], navigation_id, source)
+        if fixture.require_static_obstacles and response["structuredContent"].get("arrival_radius") != arrival_radius:
+            raise RuntimeError(f"Navigation did not retain the requested arrival radius: {response}")
+        evidence["navigation_states"].append(response["structuredContent"])
         RecordPlayerSample(evidence, before, started, fixture)
         deadline = time.monotonic() + 180
+        planning_anchor = before["position"]
+        previous_status = response["structuredContent"].get("status")
         try:
             while True:
                 player = Player(endpoint, timeout, invoke, log)
@@ -287,21 +330,35 @@ def RunEntrance(endpoint, timeout, invoke, log, source, fixture=INITIAL_FIXTURE)
                 state = Navigation(endpoint, timeout, invoke, log)
                 evidence["navigation_terminal"] = state
                 RequireNavigation(state, navigation_id, source)
+                evidence["navigation_states"].append(state)
+                if state.get("status") == "planning" and previous_status != "planning":
+                    # A replan starts only after the player rests; the sample taken before this state can predate that.
+                    player = Player(endpoint, timeout, invoke, log)
+                    RecordPlayerSample(evidence, player, started, fixture)
+                    planning_anchor = player["position"]
+                RequirePlanningStationary(state, player, planning_anchor)
+                previous_status = state.get("status")
                 if not state.get("active"):
                     final = Player(endpoint, timeout, invoke, log)
                     RecordPlayerSample(evidence, final, started, fixture)
                     evidence["remaining_distance_xy"] = HorizontalDistance(final["position"], target["position"])
-                    RequireArrival(evidence["player_samples"], state, target, fixture)
+                    RequireArrival(evidence["player_samples"], state, target, fixture, arrival_radius)
                     break
                 if time.monotonic() >= deadline:
                     raise RuntimeError(f"Fixed {source} walking timed out: {state}")
                 time.sleep(0.25)
         finally:
             evidence["walking_duration_seconds"] = time.perf_counter() - started
+        if fixture.require_static_obstacles:
+            RequireObstacleEvidence(evidence["navigation_states"])
         ActivateEntrance(endpoint, timeout, invoke, log, target, evidence)
     except Exception as error:
         failure = f"{type(error).__name__}: {error}"
         evidence["failure"] = failure
+        try:
+            evidence["grid_status_at_failure"] = GridStatus(endpoint, timeout, invoke, log)
+        except Exception as observation_error:
+            evidence["grid_status_at_failure_error"] = f"{type(observation_error).__name__}: {observation_error}"
         try:
             evidence["failure_player"] = Player(endpoint, timeout, invoke, log)
         except Exception as observation_error:

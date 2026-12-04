@@ -81,6 +81,27 @@ function this.Test()
         unitwind:expect(reason).toBe("search_limit")
     end)
 
+    unitwind:test("Edge cost multipliers detour around costly edges that remain traversable", function()
+        local grid = Flat(0, 0)
+        local function Bottom(index)
+            local _, row = grid:GridCoordinates(index)
+            return row == 0
+        end
+        local options = { edgeCost = function(_, index, _, neighbor) return Bottom(index) and Bottom(neighbor) and 4 or 1 end }
+        local path = grid:FindPath({ x = 0, y = 0, z = 10 }, { x = 8192, y = 0, z = 10 }, options)
+        assert(path)
+        unitwind:expect(#path.positions).toBe(3)
+        unitwind:expect(path.positions[2].y).toBe(4096)
+        unitwind:expect(math.abs(path.cost - 8192 * math.sqrt(2)) < 0.001).toBe(true)
+        local costly = grid:FindPath({ x = 0, y = 0, z = 10 }, { x = 8192, y = 0, z = 10 },
+            { edgeCost = function() return 4 end })
+        assert(costly)
+        unitwind:expect(#costly.positions).toBe(3)
+        unitwind:expect(costly.positions[2].y).toBe(0)
+        unitwind:expect(costly.cost).toBe(4 * 8192)
+        grid:Release()
+    end)
+
     unitwind:test("Terrain travel is directed and independent of pathgrid and interiors", function()
         local managerModule = require("morrowind-mcp.navigation.terrain.manager")
         local first, second = Flat(0, 0), Flat(3, 0)
@@ -525,13 +546,17 @@ function this.Test()
         local trace = Trace()
         local first = diagnostics.Build(trace, Lookup, nil, function() return 0 end)
         local second = diagnostics.Build(trace, Lookup, nil, function() return 0 end)
-        local function PrimitiveEqual(left, right)
+        local function PrimitiveEqual(left, right, path)
+            path = path or "diagnostics"
+            if type(left) ~= type(right) then
+                error(string.format("Diagnostic field mismatch at %s: %s versus %s", path, type(left), type(right)))
+            end
             unitwind:expect(type(left)).toBe(type(right))
             unitwind:expect(type(left) ~= "userdata" and type(left) ~= "function").toBe(true)
             if type(left) == "table" then
                 unitwind:expect(left.grid == nil and left.storage == nil).toBe(true)
                 unitwind:expect(table.size(left)).toBe(table.size(right))
-                for key, value in pairs(left) do PrimitiveEqual(value, right[key]) end
+                for key, value in pairs(left) do PrimitiveEqual(value, right[key], path .. "." .. tostring(key)) end
             else
                 unitwind:expect(left).toBe(right)
             end
@@ -608,6 +633,78 @@ function this.Test()
         unitwind:expect(budget.limited).toBe(true)
     end)
 
+    unitwind:test("A goal region reaches a supported sample without stepping on the requested origin", function()
+        local grid = Flat(0, 0)
+        grid:SetUnavailable(2, 0)
+        local path = grid:FindPath({ x = 0, y = 0, z = 10 }, { x = 8192, y = 0, z = 900 }, { arrivalRadius = 4096 })
+        assert(path and path.endpoint)
+        unitwind:expect(path.endpoint.x).toBe(4096)
+        unitwind:expect(path.endpoint.z).toBe(10)
+        unitwind:expect(path.cost).toBe(4096)
+    end)
+    unitwind:test("A goal region considers alternative reachable samples and crossing cells", function()
+        local first, second = Flat(0, 0), Flat(1, 0)
+        second:SetUnavailable(1, 1)
+        local path = first:FindPath({ x = 4096, y = 4096, z = 10 }, { x = 12288, y = 4096, z = 10 }, {
+            arrivalRadius = 4096, destinationGrid = second,
+            getGrid = function(column, row)
+                if row == 0 then return column == 0 and first or (column == 1 and second or nil) end
+            end,
+            sampleAllowed = function(grid, index)
+                return grid:WorldPosition(index).y == 4096
+            end,
+        })
+        assert(path and path.endpoint)
+        unitwind:expect(path.endpoint.x).toBe(8192)
+        unitwind:expect(path.cost).toBe(4096)
+    end)
+    unitwind:test("An unfinished goal-region search remains search_limit, not no_path", function()
+        local grid = Flat(0, 0)
+        local path, reason = grid:FindPath({ x = 0, y = 0, z = 10 }, { x = 8192, y = 8192, z = 10 }, {
+            arrivalRadius = 100, budget = budgets.new({ maxExpansions = 1 }, function() return 0 end),
+        })
+        unitwind:expect(path).toBe(nil)
+        unitwind:expect(reason).toBe("search_limit")
+    end)
+    unitwind:test("A 48-unit region on a 128 grid can end on a supported edge without a sample inside", function()
+        local grid = gridModule.new({ cellId = "exterior:small:0,0", gridX = 0, gridY = 0,
+            originX = 0, originY = 0, width = 2, height = 2, interval = 128 })
+        for row = 0, 1 do for column = 0, 1 do grid:SetSample(column, row, column * 16 + row * 16, 1) end end
+        local path = grid:FindPath({ x = 0, y = 0, z = 0 }, { x = 64, y = 64, z = 999 }, { arrivalRadius = 48 })
+        assert(path and path.endpoint)
+        unitwind:expect(path.endpoint.x).toBe(64)
+        unitwind:expect(path.endpoint.y).toBe(64)
+        unitwind:expect(path.endpoint.z).toBe(16)
+        unitwind:expect(path.positions[#path.positions].x).toBe(0)
+        grid:Release()
+    end)
+    unitwind:test("Reusing search options for a point goal does not retain a previous region predicate", function()
+        local grid, options = Flat(0, 0), { arrivalRadius = 4096 }
+        local first = grid:FindPath({ x = 0, y = 0, z = 10 }, { x = 8192, y = 0, z = 10 }, options)
+        assert(first and first.endpoint)
+        options.arrivalRadius, options.budget = nil, nil
+        local second = grid:FindPath({ x = 0, y = 0, z = 10 }, { x = 8192, y = 0, z = 10 }, options)
+        assert(second)
+        unitwind:expect(second.positions[#second.positions].x).toBe(8192)
+        unitwind:expect(second.endpoint).toBe(nil)
+    end)
+    unitwind:test("A bounded local detour leaves the parent request budget available for fallback", function()
+        local search = require("morrowind-mcp.navigation.terrain.search")
+        local grid = Flat(0, 0)
+        local start, goal = search.Node(grid, 1), search.Node(grid, 9)
+        local budget = budgets.new({ maxExpansions = 100 }, function() return 0 end)
+        local options = { budget = budget, directions = gridModule.directions, walkOnly = true, maxAdditionalExpansions = 1 }
+        local _, complete = search.Run(start, { [goal.key] = true }, options)
+        unitwind:expect(complete).toBe(false)
+        unitwind:expect(options.localLimit).toBe(true)
+        unitwind:expect(budget.limited).toBe(false)
+        options.maxAdditionalExpansions = nil
+        local settled
+        settled, complete = search.Run(start, { [goal.key] = true }, options)
+        unitwind:expect(complete).toBe(true)
+        unitwind:expect(settled[goal.key] ~= nil).toBe(true)
+        unitwind:expect(budget.expansions > 1).toBe(true)
+    end)
     local testsPassed, testsFailed = unitwind.testsPassed, unitwind.testsFailed
     unitwind:finish()
     return { testsPassed = testsPassed, testsFailed = testsFailed }

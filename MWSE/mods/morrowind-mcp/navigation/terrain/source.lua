@@ -83,6 +83,8 @@ end
 ---@field world_landscape MCP.TerrainSceneRootInspection
 ---@field collision MCP.TerrainRuntimeCollisionInspection
 ---@field rays table<string, MCP.TerrainRayProbe>
+---@field static_obstacles table Bounded static-collision and player-collision observations from the obstacle geometry probe.
+---@field actor_dimensions { reference_id: string, race_id: string?, scale: number, height: number, width_x: number, width_y: number }[] Player first, then at most 15 active NPCs.
 ---@field elapsed_milliseconds number
 ---@field memory_delta_kilobytes number
 
@@ -252,6 +254,30 @@ function this.ProbeRuntimeAccess()
         result.rays = {}
     end
 
+    result.static_obstacles = require("morrowind-mcp.navigation.obstacles.geometry").Probe()
+    result.actor_dimensions = {}
+    --- Live collision dimensions of one actor; nil when the actor has no mobile bounds.
+    ---@param reference tes3reference
+    ---@return { reference_id: string, race_id: string?, scale: number, height: number, width_x: number, width_y: number }?
+    local function Dimensions(reference)
+        local mobile = reference and reference.mobile
+        local bounds = mobile and mobile.boundSize2D
+        if not mobile or not bounds then return nil end
+        local object = reference.object
+        return { reference_id = reference.id, race_id = object.race and object.race.id,
+            scale = reference.scale, height = mobile.height, width_x = bounds.x, width_y = bounds.y }
+    end
+    if player then result.actor_dimensions[#result.actor_dimensions + 1] = Dimensions(player) end
+    for _, activeCell in ipairs(tes3.getActiveCells()) do
+        for reference in activeCell:iterateReferences(tes3.objectType.npc, false) do
+            if reference ~= player then
+                local dimensions = Dimensions(reference)
+                if dimensions then result.actor_dimensions[#result.actor_dimensions + 1] = dimensions end
+            end
+            if #result.actor_dimensions >= 16 then break end
+        end
+        if #result.actor_dimensions >= 16 then break end
+    end
     result.elapsed_milliseconds = (os.clock() - startedAt) * 1000
     result.memory_delta_kilobytes = collectgarbage("count") - memoryBefore
     return result

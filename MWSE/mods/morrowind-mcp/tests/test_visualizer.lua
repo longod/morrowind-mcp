@@ -230,6 +230,36 @@ function this.Test()
         unitwind:expect(meshes).toBe(1)
     end)
 
+    unitwind:test("MCM obstacle display is independent, deferred and never requests baking", function()
+        local visualizer, grid = CreateRenderFixture()
+        local snapshots = 0
+        ---@diagnostic disable-next-line: missing-fields
+        visualizer.obstacleService = { GetSnapshot = function()
+            snapshots = snapshots + 1
+            return { tiles = { { cell_id = "source", state = "ready", unknown_count = 0,
+                min = { x = 0, y = 0, z = 0 }, max = { x = 100, y = 100, z = 0 },
+                blocked_edges = { { from = { x = 0, y = 0, z = 0 }, to = { x = 100, y = 0, z = 0 } } },
+                blocked_nodes = { { x = 100, y = 0, z = 0 } } } } }
+        end, RequestTile = function() error("Rendering must not request baking") end }
+        local options = { staticObstacleEnabled = true }
+        for key in pairs(displayShapes) do options[key] = false end
+        visualizer:SetDisplayOptions(options)
+        visualizer:Tick()
+        unitwind:expect(snapshots).toBe(1)
+        unitwind:expect(#visualizer.obstacleRoot.children).toBe(2)
+        unitwind:expect(visualizer.options.terrainEnabled).toBe(false)
+        visualizer:SetDisplayOptions({ staticObstacleEnabled = false })
+        unitwind:expect(snapshots).toBe(1)
+        visualizer:Tick()
+        unitwind:expect(visualizer.root).toBe(nil)
+        visualizer:SetDisplayOptions({ staticObstacleEnabled = true })
+        visualizer:Tick()
+        unitwind:expect(snapshots).toBe(2)
+        unitwind:expect(#visualizer.obstacleRoot.children).toBe(2)
+        visualizer:Remove()
+        grid:Release()
+    end)
+
     local testsPassed, testsFailed = unitwind.testsPassed, unitwind.testsFailed
     unitwind:finish()
     return { testsPassed = testsPassed, testsFailed = testsFailed }

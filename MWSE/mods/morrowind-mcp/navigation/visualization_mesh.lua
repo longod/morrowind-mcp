@@ -161,4 +161,57 @@ function this.BuildPointQuadBatch(points, color, size, zOffset)
     return mesh
 end
 
+--- Render only already-requested tiles. Caps keep each NiTriShape well below 16-bit vertex-index limits.
+---@param snapshot MCP.ObstacleSnapshot
+---@param activeCellIds table<MCP.CellIdentityKey, boolean> Tiles and samples outside these cells are skipped.
+---@param width number Ribbon width; point quads scale from it.
+---@param offset number? Vertical offset above the baked positions.
+---@return { edges: MCP.VisualizationMesh, nodes: MCP.VisualizationMesh, support_edges: MCP.VisualizationMesh, support_nodes: MCP.VisualizationMesh }
+function this.BuildObstacleMeshes(snapshot, activeCellIds, width, offset)
+    local blockedColor = { r = 255, g = 72, b = 72, a = 255 }
+    local tightColor = { r = 255, g = 144, b = 32, a = 255 }
+    local colors = { queued = { r = 144, g = 144, b = 144, a = 255 },
+        baking = { r = 255, g = 192, b = 64, a = 255 }, ready = { r = 64, g = 224, b = 255, a = 255 },
+        unavailable = { r = 255, g = 64, b = 224, a = 255 } }
+    local ribbons, points = {}, {}
+    local function Ribbon(first, last, color)
+        if #ribbons < 4096 then ribbons[#ribbons + 1] = { from = first, to = last, color = color } end
+    end
+    for _, tile in ipairs(snapshot.tiles) do
+        if activeCellIds[tile.cell_id] then
+            local color = colors[tile.state] or colors.queued
+            if tile.state == "ready" and (tile.unknown_count or 0) > 0 then color = colors.queued end
+            local height = math.max(tile.min.z, tile.max.z)
+            local corners = { { x = tile.min.x, y = tile.min.y, z = height }, { x = tile.max.x, y = tile.min.y, z = height },
+                { x = tile.max.x, y = tile.max.y, z = height }, { x = tile.min.x, y = tile.max.y, z = height } }
+            for index = 1, 4 do Ribbon(corners[index], corners[index % 4 + 1], color) end
+            if tile.state == "ready" then
+                for _, edge in ipairs(tile.blocked_edges) do Ribbon(edge.from, edge.to, blockedColor) end
+                for _, edge in ipairs(tile.tight_edges or {}) do Ribbon(edge.from, edge.to, tightColor) end
+                for _, point in ipairs(tile.blocked_nodes) do if #points < 1024 then points[#points + 1] = point end end
+            end
+        end
+    end
+    local supportPoints, supportRibbons = {}, {}
+    local supportColor = { r = 64, g = 224, b = 255, a = 255 }
+    local pathColor = { r = 255, g = 216, b = 72, a = 255 }
+    if snapshot.supports then
+        for _, sample in ipairs(snapshot.supports.samples) do
+            if activeCellIds[sample.cell_id] and #supportPoints < 256 then supportPoints[#supportPoints + 1] = sample.position end
+        end
+        for _, edge in ipairs(snapshot.supports.edges) do
+            if #supportRibbons < 512 then supportRibbons[#supportRibbons + 1] = { from = edge.from, to = edge.to,
+                color = edge.tight and tightColor or supportColor } end
+        end
+        for index = 2, #snapshot.supports.path do
+            if #supportRibbons < 1024 then supportRibbons[#supportRibbons + 1] = {
+                from = snapshot.supports.path[index - 1], to = snapshot.supports.path[index], color = pathColor } end
+        end
+    end
+    return { edges = this.BuildRibbonBatch(ribbons, width, offset),
+        nodes = this.BuildPointQuadBatch(points, blockedColor, width * 3, offset),
+        support_edges = this.BuildRibbonBatch(supportRibbons, width, offset),
+        support_nodes = this.BuildPointQuadBatch(supportPoints, supportColor, width * 2, offset) }
+end
+
 return this

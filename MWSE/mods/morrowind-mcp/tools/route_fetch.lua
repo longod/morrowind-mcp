@@ -48,7 +48,9 @@ function this.new(params)
         "Travel nodes include reference_id, kind, source_cell_id, position, destinations with cell_id and marker_position, target_relation, walk_distance, and route_node_count. " ..
         "Travel transitions currently come from doors leading to another cell. " ..
         "mode=navigation reads the latest server-wide navigation state, including terminal results, even in menu mode. " ..
-        "completed retains the existing horizontal waypoint arrival criterion; it does not guarantee interaction range, height, or visibility. " ..
+        "For terrain attempts it includes route: kind complete or partial, at most 512 waypoints, stop_position, remaining_distance_xy, " ..
+        "and for partial routes remaining_line_distance, verification_scope and frontier. planned and partial never mean the destination was reached. " ..
+        "Terrain arrival_radius is a horizontal goal region, default 48 game units. completed also requires the actual player inside it; interaction range, height, and visibility remain caller checks. " ..
         "route_source defaults to pathgrid and selects destination and travel-node queries. Experimental terrain queries support completed neighboring exterior grids, " ..
         "return terrain-only candidates without object-obstacle checks, and never fall back to pathgrid. " ..
         "Terrain uses active grids and optionally retained inactive grids, with exterior-to-exterior doors only. " ..
@@ -60,12 +62,15 @@ function this.new(params)
             position_y = jsonrpc.NumberSchema("Destination Y", "Optional destination Y coordinate in world space, in Morrowind game units."),
             position_z = jsonrpc.NumberSchema("Destination Z", "Optional destination Z coordinate in world space, in Morrowind game units."),
             cell_id = jsonrpc.StringSchema("Destination Cell", "Optional cell containing the destination.", nil, 64),
+            arrival_radius = jsonrpc.NumberSchema("Arrival Radius", "Terrain destination-only horizontal goal radius in game units; default 48. Does not request obstacle baking or guarantee clearance.", 0.001, 8192),
             route_source = jsonrpc.UntitledSingleSelectEnumSchema({ "pathgrid", "terrain" }, "Route Source",
                 "Source for walking and travel-node discovery. terrain uses completed exterior grids without object-obstacle checks. Ignored in navigation mode.", "pathgrid"),
         }),
         outputSchema = jsonrpc.OutputSchema({
             navigation = jsonrpc.JsonObjectSchema(),
             destination_walkable = jsonrpc.BooleanSchema("Destination Walkable", "Whether a walking candidate is currently known from the selected source; terrain does not guarantee object-obstacle clearance."),
+            arrival_radius = jsonrpc.NumberSchema("Arrival Radius", "Effective terrain destination region radius."),
+            selected_goal_position = jsonrpc.JsonObjectSchema(),
             route_source = jsonrpc.StringSchema("Route Source", "Selected source for destination and travel-node discovery."),
             search_complete = jsonrpc.BooleanSchema("Search Complete", "False when search limits leave results unresolved; omitted for complete searches."),
             reason = jsonrpc.StringSchema("Reason", "search_limit, terrain_pending or terrain_unavailable when discovery is incomplete."),
@@ -117,6 +122,11 @@ function this:Validate(params)
     end
     local arguments = params.arguments or {}
     local hasDestination = arguments["cell_id"] ~= nil or arguments["position_x"] ~= nil or arguments["position_y"] ~= nil or arguments["position_z"] ~= nil
+    if arguments["arrival_radius"] ~= nil and (not hasDestination or arguments["mode"] == "navigation"
+        or (arguments["route_source"] or "pathgrid") ~= "terrain") then
+        table.insert(result.errors, { path = "arrival_radius", message = "arrival_radius requires a terrain destination in routes mode." })
+        result.valid = false
+    end
     if hasDestination and arguments["mode"] == "navigation" then
         table.insert(result.errors, { path = "$", message = "Destination arguments are only valid in routes mode." })
         result.valid = false
@@ -160,7 +170,7 @@ function this:Execute(arguments, context)
     local destinationWalkable = nil
     local walkMetadata
     if destination then
-        destinationWalkable, walkMetadata = context.IsDestinationWalkable(start, destination, arguments["route_source"])
+        destinationWalkable, walkMetadata = context.IsDestinationWalkable(start, destination, arguments["route_source"], arguments["arrival_radius"])
     end
     local nodes, metadata = context.FindReachableTravelNodes(start, destination, arguments["route_source"])
     local incomplete = (walkMetadata and walkMetadata.complete == false) or (metadata and metadata.complete == false)
@@ -171,6 +181,8 @@ function this:Execute(arguments, context)
     end
     return jsonrpc.CallToolResult(nil, jsonrpc.object({
         destination_walkable = destinationWalkable,
+        arrival_radius = destination and arguments["route_source"] == "terrain" and (arguments["arrival_radius"] or 48) or nil,
+        selected_goal_position = walkMetadata and walkMetadata.selectedGoalPosition or nil,
         route_source = arguments["route_source"] or "pathgrid",
         search_complete = searchComplete,
         reason = reason,

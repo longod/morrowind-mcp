@@ -40,6 +40,7 @@ function this.new(params)
                 lookingAt = jsonrpc.JsonObjectSchema(),
                 -- serviceActor = jsonrpc.JsonObjectSchema(),
                 serialization = jsonrpc.JsonObjectSchema(),
+                activation_distance = jsonrpc.NumberSchema("Activation Distance", "Current engine player activation distance in game units, including telekinesis; targetability still requires actual target confirmation."),
             }
         ),
         annotations = jsonrpc.ToolAnnotations(nil, true, false)
@@ -118,6 +119,7 @@ function this:Execute(arguments, context)
 
     local structuredContent = jsonrpc.object({
         serialization = serializer:GetMetadata(),
+        activation_distance = distanceUnit,
         playerTarget = playerTarget,
         lookingAt = lookingAt,
         -- helpLayerMenu = ui.tes3uiElement(helpLayerMenu),

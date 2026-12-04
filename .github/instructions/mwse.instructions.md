@@ -19,6 +19,7 @@ applyTo: MWSE/mods/morrowind-mcp/**/*.lua
 
 - コメントは、実装の意図や非自明な判断が読み手に伝わるように**必ず**書く
 - Lua Annotaton を積極的に使用して、引数や戻り値の型や制約を明示する
+- LuaLS の診断を抑制する場合は `---@diagnostic disable-next-line` または `---@diagnostic disable-line` で該当行に限定する。ファイル単位の `---@diagnostic disable` は使用しない（テストの部分的な fixture も同様）
 - Lua Annotation の前にコメントを書く場合は、`--- ` を使用してコメントアウトする
 - 関数全体の目的、契約、前提条件は関数コメントで説明する
 - 分岐、例外処理、エッジケース、ログ出力など局所的な理由は、その処理の直前にコメントを書く

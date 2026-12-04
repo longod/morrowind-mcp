@@ -7,6 +7,7 @@ local terrainSource = require("morrowind-mcp.navigation.terrain.source")
 ---@field logger mwseLogger
 ---@field resource MCP.ResourceManager TODO use MCP.IResourceManager
 ---@field terrainGridManager MCP.TerrainGridManager
+---@field obstacleService MCP.ObstacleService?
 local this = {}
 setmetatable(this, { __index = base })
 
@@ -82,9 +83,11 @@ function this:Execute(arguments, context)
             false
         )
     elseif action == "terrain:GetGridStatus" then
+        local status = self.terrainGridManager:GetStatus() ---@type table
+        if self.obstacleService then status.obstacles = self.obstacleService:GetSnapshot() end
         return jsonrpc.CallToolResult(
             jsonrpc.TextContent("Terrain grid status fetched."),
-            jsonrpc.object(self.terrainGridManager:GetStatus()),
+            jsonrpc.object(status),
             false
         )
     elseif action == "terrain:StartQualityComparison" then

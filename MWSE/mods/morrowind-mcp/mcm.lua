@@ -250,6 +250,15 @@ local function OnModConfigReady(e)
                 table = config.development,
             }),
         })
+        dev:createOnOffButton({
+            label = "Debug Mode",
+            description = "Enable debug mode.",
+            variable = mwse.mcm.createTableVariable({
+                id = "debug",
+                table = config.development,
+            }),
+            restartRequired = true,
+        })
         local navigationVisualizer = dev:createCategory({
             label = "Navigation Visualizer",
             description = "Requires Debug Mode at startup. Display changes apply without restarting.",
@@ -262,6 +271,7 @@ local function OnModConfigReady(e)
             { id = "nodeEnabled", label = "Nodes", description = "Pathgrid node markers." },
             { id = "travelDoorEnabled", label = "Door Positions", description = "Travel door position markers." },
             { id = "terrainEnabled", label = "Terrain Grid", description = "Walkable terrain grid with green interior edges and white cell borders." },
+            { id = "staticObstacleEnabled", label = "Static Obstacles", description = "Demand-baked obstacle tiles, blocked samples and blocked connections. Displaying this layer never starts baking." },
         }
         for _, item in ipairs(displayItems) do
             local id = item.id
@@ -317,15 +327,6 @@ local function OnModConfigReady(e)
                 id = "unitTest",
                 table = config.development,
             }),
-        })
-        dev:createOnOffButton({
-            label = "Debug Mode",
-            description = "Enable debug mode.",
-            variable = mwse.mcm.createTableVariable({
-                id = "debug",
-                table = config.development,
-            }),
-            restartRequired = true,
         })
     end
 end

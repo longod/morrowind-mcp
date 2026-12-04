@@ -462,6 +462,52 @@ function this.Test()
         unitwind:expect(status.results["128-soa"].sampler.triangle_storage_mode).toBe("soa")
     end)
 
+    unitwind:test("A goal region can reach resident data even when its center is unavailable", function()
+        local gridModule = require("morrowind-mcp.navigation.terrain.grid")
+        local grid = gridModule.new({ cellId = "exterior:edge:0,0", gridX = 0, gridY = 0,
+            originX = 0, originY = 0, interval = 4096, width = 3, height = 3 })
+        for row = 0, 2 do for column = 0, 2 do grid:SetSample(column, row, 0, 1) end end
+        local manager = managerModule.new()
+        manager:RegisterGrid(grid)
+        local state, path = manager:FindPath({ position = { x = 4096, y = 4096, z = 0 } },
+            { position = { x = 8200, y = 4096, z = 1000 } }, { validateObstacles = false, arrivalRadius = 16 })
+        unitwind:expect(state).toBe("ready")
+        assert(path)
+        assert(path.endpoint)
+        unitwind:expect(path.endpoint.x).toBe(8192)
+        local _, _, reason = manager:FindPath({ position = { x = 4096, y = 4096, z = 0 } },
+            { position = { x = 8300, y = 4096, z = 1000 } }, { validateObstacles = false, arrivalRadius = 16 })
+        unitwind:expect(reason).toBe("terrain_unavailable")
+    end)
+    unitwind:test("Missing, pending and unsupported regional goals return before any A star expansions", function()
+        local gridModule = require("morrowind-mcp.navigation.terrain.grid")
+        local budgets = require("morrowind-mcp.navigation.search_budget")
+        local grid = gridModule.new({ cellId = "exterior:early:0,0", gridX = 0, gridY = 0,
+            originX = 0, originY = 0, interval = 4096, width = 3, height = 3 })
+        for row = 0, 2 do for column = 0, 2 do grid:SetSample(column, row, 0, 1) end end
+        local manager = managerModule.new()
+        manager:RegisterGrid(grid)
+        local start = { position = { x = 4096, y = 4096, z = 0 } }
+        local goal = { position = { x = 20000, y = 4096, z = 0 } }
+        local budget = budgets.new(nil, function() return 0 end)
+        local _, _, reason = manager:FindPath(start, goal, { arrivalRadius = 48, validateObstacles = false, budget = budget })
+        unitwind:expect(reason).toBe("terrain_unavailable")
+        unitwind:expect(budget.expansions).toBe(0)
+        manager.gridCellIds[2] = { [0] = "pending" }
+        -- Only the job's presence marks the cell pending.
+        ---@diagnostic disable-next-line: missing-fields
+        local pending = {} ---@type MCP.TerrainGridJob
+        manager.jobs.pending = pending
+        budget = budgets.new(nil, function() return 0 end)
+        _, _, reason = manager:FindPath(start, goal, { arrivalRadius = 48, validateObstacles = false, budget = budget })
+        unitwind:expect(reason).toBe("terrain_pending")
+        unitwind:expect(budget.expansions).toBe(0)
+        for row = 0, 2 do for column = 0, 2 do grid:SetUnavailable(column, row) end end
+        budget = budgets.new(nil, function() return 0 end)
+        _, _, reason = manager:FindPath(start, start, { arrivalRadius = 48, validateObstacles = false, budget = budget })
+        unitwind:expect(reason).toBe("no_path")
+        unitwind:expect(budget.expansions).toBe(0)
+    end)
     local testsPassed, testsFailed = unitwind.testsPassed, unitwind.testsFailed
     unitwind:finish()
     return { testsPassed = testsPassed, testsFailed = testsFailed }

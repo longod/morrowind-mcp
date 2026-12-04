@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import math
 import time
+from pathlib import Path
 from typing import Any
 
 from case_api import Scenario, Suite
 from suites.initial_navigate import CallTool, CellIdentity
+from mwmcp_test_support.inspector import InvokeTypedToolCalls
 
 
 EXPECTED_CELL = "exterior:Seyda Neen:-2,-9"
@@ -86,6 +88,7 @@ def VerifyContract(endpoint: str, timeout: int, invoke, evaluate, log) -> dict[s
     tools = {tool["name"]: tool for tool in response.document["result"]["tools"]}
     capabilities = CallTool(endpoint, timeout, invoke, log, "mw-capabilities-fetch", {})["result"]["structuredContent"]["tools"]
     conditions = {tool["name"]: tool["conditions"] for tool in capabilities}
+    typed_operations = []
     for description in (tools["mw-route-navigate"]["description"], conditions["mw-route-navigate"]):
         if "exterior" not in description.lower() or "pathgrid" not in description.lower():
             raise RuntimeError("Navigation descriptions do not identify exterior terrain scope and pathgrid independence.")
@@ -98,6 +101,12 @@ def VerifyContract(endpoint: str, timeout: int, invoke, evaluate, log) -> dict[s
             raise RuntimeError(f"{name} does not identify terrain as experimental.")
         if "search_complete" not in tool["outputSchema"]["properties"]:
             raise RuntimeError(f"{name} does not declare incomplete search metadata.")
+        properties = tool["inputSchema"]["properties"]
+        radius = properties.get("arrival_radius", {})
+        if radius.get("type") != "number" or radius.get("minimum") != 0.001 or radius.get("maximum") != 8192:
+            raise RuntimeError(f"{name} does not declare the bounded horizontal arrival radius: {radius}")
+        if "target_id" in properties or "clearance" in properties:
+            raise RuntimeError(f"{name} unexpectedly exposes an object-specific mode or mutable body clearance.")
         invalid = CallTool(endpoint, timeout, invoke, log, name, {
             **DestinationArguments(DESTINATION), "route_source": "invalid",
         }, allow_error=True)
@@ -105,7 +114,97 @@ def VerifyContract(endpoint: str, timeout: int, invoke, evaluate, log) -> dict[s
         text = " ".join(block.get("text", "") for block in result.get("content", []) if block.get("type") == "text")
         if result.get("isError") is not True or "structuredContent" in result or "route_source" not in text:
             raise RuntimeError(f"{name} did not reject route_source at input validation: {result}")
-    return {"route_sources": ["pathgrid", "terrain"], "default": "pathgrid", "experimental": True}
+        rejected = [{**DestinationArguments(DESTINATION), "arrival_radius": value} for value in (0, -1, 8193, "48", "not-a-number")]
+        rejected.append({**DestinationArguments(DESTINATION), "arrival_radius": 48, "route_source": "pathgrid"})
+        if name == "mw-route-fetch":
+            rejected.extend(({"mode": "navigation", "route_source": "terrain", "arrival_radius": 48},
+                             {"mode": "routes", "route_source": "terrain", "arrival_radius": 48}))
+        else:
+            rejected.append({"action": "cancel_navigation", "route_source": "terrain", "arrival_radius": 48})
+        for arguments in rejected:
+            typed_operations.append({"tool_name": name, "arguments": arguments})
+    log("[RUN] typed HTTP arrival-radius validation using tests/mcp_http_client.ps1")
+    results = InvokeTypedToolCalls(Path(__file__).resolve().parents[3], endpoint, typed_operations, timeout)
+    for operation, invalid in zip(typed_operations, results, strict=True):
+        log(f"[TYPED REQUEST] {operation!r} [RESPONSE] {invalid!r}")
+        text = " ".join(block.get("text", "") for block in invalid.get("content", []) if block.get("type") == "text")
+        if invalid.get("isError") is not True or "arrival_radius" not in text or "structuredContent" in invalid:
+            raise RuntimeError(f"Tool did not reject invalid arrival radius at the JSON boundary: {operation}, {invalid}")
+    log("[EXIT] 0")
+    planning = VerifyPlanContract(endpoint, timeout, invoke, log, tools["mw-route-navigate"])
+    before = Player(endpoint, timeout, invoke, log)
+    deadline = time.monotonic() + 30
+    while True:
+        status = CallTool(endpoint, timeout, invoke, log, "mw-debug-action", {"action": "terrain:GetGridStatus"})["result"]["structuredContent"]
+        if status.get("pending_count") == 0 and status.get("queued_count") == 0:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Terrain did not become ready for the region contract: {status}")
+        time.sleep(0.25)
+    query = CallTool(endpoint, timeout, invoke, log, "mw-route-fetch", DestinationArguments(before["position"]))["result"]["structuredContent"]
+    selected = query.get("selected_goal_position")
+    if (query.get("arrival_radius") != 48 or query.get("destination_walkable") is not True
+            or query.get("search_complete") is False or not selected or HorizontalDistance(selected, before["position"]) > 48):
+        raise RuntimeError(f"The default arrival region was not passed through or reported truthfully: {query}")
+    target = CallTool(endpoint, timeout, invoke, log, "mw-target-fetch", {"detail_level": "minimal"})["result"]["structuredContent"]
+    distance = target.get("activation_distance")
+    if isinstance(distance, bool) or not isinstance(distance, (int, float)) or not math.isfinite(distance) or distance <= 0:
+        raise RuntimeError(f"The target tool did not expose the engine activation distance: {target}")
+    after = Player(endpoint, timeout, invoke, log)
+    if CellIdentity(before["cell"]) != CellIdentity(after["cell"]) or HorizontalDistance(before["position"], after["position"]) > 2:
+        raise RuntimeError("Arrival-region discovery moved the player.")
+    return {"route_sources": ["pathgrid", "terrain"], "default": "pathgrid", "experimental": True,
+            "arrival_region": query, "activation_distance": distance, "player_unchanged": True, "plan": planning}
+
+
+def VerifyPlanContract(endpoint: str, timeout: int, invoke, log, tool: dict[str, Any]) -> dict[str, Any]:
+    """Reject conflicting plan/partial options, then plan the fixed route without moving the player."""
+    properties = tool["inputSchema"]["properties"]
+    if "plan" not in properties["action"].get("enum", []):
+        raise RuntimeError(f"mw-route-navigate does not expose action=plan: {properties['action']}")
+    partial = properties.get("allow_partial", {})
+    if partial.get("type") != "boolean" or partial.get("default") is not False:
+        raise RuntimeError(f"mw-route-navigate does not declare a default-off allow_partial: {partial}")
+    destination = DestinationArguments(DESTINATION)
+    expectations = [
+        ({"action": "plan", **destination, "route_source": "pathgrid"}, "route_source"),
+        ({"action": "plan", "route_source": "terrain"}, "position_x"),
+        ({"action": "navigate", **destination, "route_source": "pathgrid", "allow_partial": True}, "allow_partial"),
+        ({"action": "plan", **destination, "allow_partial": True}, "allow_partial"),
+        ({"action": "cancel_navigation", "allow_partial": True}, "allow_partial"),
+        ({"action": "navigate", **destination, "allow_partial": "true"}, "allow_partial"),
+    ]
+    operations = [{"tool_name": "mw-route-navigate", "arguments": arguments} for arguments, _ in expectations]
+    log("[RUN] typed HTTP plan/partial validation using tests/mcp_http_client.ps1")
+    results = InvokeTypedToolCalls(Path(__file__).resolve().parents[3], endpoint, operations, timeout)
+    for (arguments, field), invalid in zip(expectations, results, strict=True):
+        log(f"[TYPED REQUEST] {arguments!r} [RESPONSE] {invalid!r}")
+        text = " ".join(block.get("text", "") for block in invalid.get("content", []) if block.get("type") == "text")
+        if invalid.get("isError") is not True or field not in text or "structuredContent" in invalid:
+            raise RuntimeError(f"mw-route-navigate did not reject {field} at the JSON boundary: {arguments}, {invalid}")
+    log("[EXIT] 0")
+    before = Player(endpoint, timeout, invoke, log)
+    started = CallTool(endpoint, timeout, invoke, log, "mw-route-navigate", {"action": "plan", **destination})["result"]["structuredContent"]
+    if started.get("status") != "planning" or started.get("movement_started") is not False or not started.get("navigation_id"):
+        raise RuntimeError(f"Plan-only terrain did not start as non-moving planning: {started}")
+    deadline = time.monotonic() + 60
+    while True:
+        state = Navigation(endpoint, timeout, invoke, log)
+        if state.get("navigation_id") != started["navigation_id"] or state.get("movement_started"):
+            raise RuntimeError(f"Plan-only terrain changed identity or started movement: {state}")
+        if not state.get("active"):
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Plan-only terrain did not finish: {state}")
+        time.sleep(0.25)
+    route = state.get("route") or {}
+    after = Player(endpoint, timeout, invoke, log)
+    if (state.get("status") != "planned" or route.get("kind") != "complete" or not route.get("waypoints")
+            or HorizontalDistance(route.get("stop_position", {"x": math.inf, "y": math.inf}), DESTINATION) > 48):
+        raise RuntimeError(f"Plan-only terrain did not publish the fixed complete route: {state}")
+    if HorizontalDistance(before["position"], after["position"]) > 2:
+        raise RuntimeError(f"Plan-only terrain moved the player: before={before}, after={after}")
+    return {"navigation": state, "player_unchanged": True}
 
 
 def VerifyTerrainArrival(endpoint: str, timeout: int, invoke, evaluate, log) -> dict[str, Any]:
